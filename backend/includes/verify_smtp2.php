@@ -373,14 +373,12 @@ try {
         $conn->query("UPDATE csv_list SET status = 'completed' WHERE status = 'running'");
     }
 
-    // Get verification stats
+    // Get verification stats (for response only)
     $total    = $conn->query("SELECT COUNT(*) as total FROM emails")->fetch_row()[0];
-    $verified = $conn->query("SELECT COUNT(*) as valid FROM emails WHERE domain_status = 1")->fetch_row()[0];
-    $invalid  = $conn->query("SELECT COUNT(*) as invalid FROM emails WHERE domain_status = 0")->fetch_row()[0];
+    $verified = $conn->query("SELECT COUNT(*) as valid FROM emails WHERE domain_status = 1 AND domain_processed = 1")->fetch_row()[0];
+    $invalid  = $conn->query("SELECT COUNT(*) as invalid FROM emails WHERE domain_status = 0 AND domain_processed = 1")->fetch_row()[0];
 
-    // Update csv_list with valid and invalid counts (safe, as values are integers)
-    $conn->query("UPDATE csv_list SET valid_count = $verified, invalid_count = $invalid WHERE status IN ('running', 'completed')");
-   
+    // Update csv_list counts per-list using only actually processed emails (domain_processed=1)
     update_all_csv_list_stats($conn);
 
     echo json_encode([
@@ -403,16 +401,17 @@ try {
 }
 
 function update_all_csv_list_stats($conn) {
+    // Only count emails that have been actually processed (domain_processed=1)
+    // domain_status=0 with domain_processed=0 = unprocessed, must NOT count as invalid
     $bulkUpdateSql = "
         UPDATE csv_list cl
         JOIN (
           SELECT 
             csv_list_id,
-            SUM(CASE WHEN domain_status = 1 THEN 1 ELSE 0 END) AS valid_count,
-            SUM(CASE WHEN domain_status = 0 THEN 1 ELSE 0 END) AS invalid_count,
+            SUM(CASE WHEN domain_status = 1 AND domain_processed = 1 THEN 1 ELSE 0 END) AS valid_count,
+            SUM(CASE WHEN domain_status = 0 AND domain_processed = 1 THEN 1 ELSE 0 END) AS invalid_count,
             COUNT(*) AS total_emails
           FROM emails
-          WHERE domain_status IN (0, 1)
           GROUP BY csv_list_id
         ) e ON e.csv_list_id = cl.id
         SET 

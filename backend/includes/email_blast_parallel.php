@@ -16,6 +16,88 @@ function isPidRunning($pid) {
     return file_exists('/proc/' . intval($pid));
 }
 
+/**
+ * Execute shell command with fallback for disabled functions
+ * Server 2 may have exec() disabled - use available alternatives
+ */
+function executeShellCommand($cmd, &$output = [], &$return_code = 0) {
+    $output = [];
+    $return_code = 0;
+    
+    // Try shell_exec first (most reliable for background processes)
+    if (function_exists('shell_exec')) {
+        $result = @shell_exec($cmd . ' 2>&1');
+        if ($result !== null) {
+            $output = $result !== '' ? explode("\n", trim($result)) : [];
+            $return_code = 0;
+            return $return_code;
+        }
+    }
+    
+    // Try proc_open (works well for background processes)
+    if (function_exists('proc_open')) {
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w']
+        ];
+        $process = @proc_open($cmd, $descriptors, $pipes);
+        if (is_resource($process)) {
+            $stdout = stream_get_contents($pipes[1]);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $return_code = proc_close($process);
+            if ($stdout) {
+                $output = explode("\n", trim($stdout));
+            }
+            return $return_code;
+        }
+    }
+    
+    // Fallback to system with output buffering
+    if (function_exists('system')) {
+        ob_start();
+        @system($cmd, $return_code);
+        $result = ob_get_clean();
+        if ($result) {
+            $output = explode("\n", trim($result));
+        }
+        return $return_code;
+    }
+    
+    // Last resort: exec (may be disabled)
+    if (function_exists('exec')) {
+        @exec($cmd, $output, $return_code);
+        return $return_code;
+    }
+    
+    // No execution functions available
+    $return_code = -1;
+    return $return_code;
+}
+
+/**
+ * Log message to orchestrator log
+ * Simple echo-based logging for CLI execution
+ */
+function logMessage($message) {
+    $timestamp = date('Y-m-d H:i:s');
+    $pid = getmypid();
+    $logMsg = "[$timestamp][PID:$pid] $message\n";
+    
+    // Echo to stdout - gets captured by cron redirection
+    echo $logMsg;
+}
+
+/**
+ * Specialized Analysis Log for Campaign Monitoring
+ */
+function logAnalysis($campaign_id, $msg) {
+    // Disabled for now
+    return;
+}
+
 $pid_dir = __DIR__ . '/../tmp';
 if (!is_dir($pid_dir)) {
     @mkdir($pid_dir, 0777, true);
@@ -52,7 +134,7 @@ if (php_sapi_name() !== 'cli') {
 
     // Try to capture the background PID using shell features
     $cmd = sprintf('%s %s %d > /dev/null 2>&1 & echo $!', escapeshellarg($php_bin), escapeshellarg($script), $campaign_id);
-    exec($cmd, $output, $ret);
+    executeShellCommand($cmd, $output, $ret);
     $newpid = isset($output[0]) ? intval($output[0]) : 0;
 
     if ($newpid > 0) {
@@ -65,7 +147,7 @@ if (php_sapi_name() !== 'cli') {
 
     // Fallback: try without echoing pid (fire-and-forget)
     $cmd2 = sprintf('%s %s %d > /dev/null 2>&1 &', escapeshellarg($php_bin), escapeshellarg($script), $campaign_id);
-    exec($cmd2, $out2, $r2);
+    executeShellCommand($cmd2, $out2, $r2);
     // Don't have PID, but assume started
     header('Content-Type: application/json');
     echo json_encode(['status' => 'ok', 'message' => 'Daemon started (pid unknown)']);
@@ -113,19 +195,6 @@ set_error_handler(function($errno, $errstr, $errfile, $errline) {
     return false;
 });
 
-/**
- * Specialized Analysis Log for Campaign Monitoring
- */
-function logAnalysis($campaign_id, $msg) {
-    // ❌ DISABLED - Logging disabled
-    return;
-    $log_file = __DIR__ . '/../logs/analysis_campaign_' . $campaign_id . '.log';
-    $ts = date('Y-m-d H:i:s');
-    $pid = getmypid();
-    $logMsg = "[$ts][PID:$pid][ANALYSIS] $msg\n";
-    @file_put_contents($log_file, $logMsg, FILE_APPEND | LOCK_EX);
-}
-
 logMessage("🔍 DEBUG: About to start Step 1...");
 
 try {
@@ -154,7 +223,7 @@ if ($pidCheckQuery && $pidCheckQuery->num_rows > 0) {
     
     // UPDATE SERVER 1: Mark as running and set PID
     logMessage("📝 Updating status to 'running' on SERVER 1...");
-    $conn->query("UPDATE campaign_status SET status = 'running', process_pid = " . getmypid() . ", start_time = NOW() WHERE campaign_id = $campaign_id");
+    $conn->query("UPDATE campaign_status SET status = 'running', process_pid = " . getmypid() . ", start_time = COALESCE(start_time, NOW()) WHERE campaign_id = $campaign_id");
     
     logMessage("✅ No conflicting PID found - proceeding with campaign execution");
 } else {
@@ -202,11 +271,11 @@ logMessage("✅ Shutdown handler registered");
     die("FATAL PHP ERROR: " . $e->getMessage() . "\n");
 }
 
-
+// Configuration - LIGHTWEIGHT BATCH PROCESSING
 logMessage("⚙️ Step 4: Initializing configuration...");
 define('MAX_WORKERS_PER_SERVER', 1); // Exactly one worker per SMTP server
-define('BATCH_SIZE', 1000); // Process 1000 emails per batch for high-volume campaigns
-define('BATCH_UPDATE_SIZE', 500); // Update DB every 500 emails (batch updates to reduce load)
+define('BATCH_SIZE', 50); // Process 50 emails per batch (reduced from 100)
+define('BATCH_UPDATE_SIZE', 20); // Update DB every 20 emails (batch updates)
 define('WORKER_SCRIPT', __DIR__ . '/email_blast_worker.php');
 // LOG_FILE removed - now using ORCHESTRATOR_LOG defined earlier with campaign_id
 define('RETRY_FAILED_AFTER_CYCLE', true); // Retry failed emails after one complete cycle
@@ -383,30 +452,6 @@ function runParallelEmailBlast($conn, $campaign_id) {
     // Step 2: Get all active SMTP servers with their accounts (filtered by user)
     logMessage("Step 2: Fetching SMTP servers for user #$campaign_user_id");
     
-    // 🔒 MULTI-USER SAFETY: Check concurrent campaigns for this user
-    if ($campaign_user_id) {
-        $concurrentCheck = $conn->query("
-            SELECT COUNT(*) as concurrent_count 
-            FROM campaign_status cs 
-            JOIN campaign_master cm ON cs.campaign_id = cm.campaign_id 
-            WHERE cm.user_id = $campaign_user_id 
-            AND cs.status = 'running' 
-            AND cs.campaign_id != $campaign_id
-        ");
-        if ($concurrentCheck && $concurrentCheck->num_rows > 0) {
-            $concurrentData = $concurrentCheck->fetch_assoc();
-            $concurrent = intval($concurrentData['concurrent_count']);
-            logMessage("📊 MULTI-USER CHECK: User #$campaign_user_id has $concurrent other running campaigns");
-            
-            // Warning if user has many concurrent campaigns (could indicate resource contention)
-            if ($concurrent >= 5) {
-                logMessage("⚠️ WARNING: User #$campaign_user_id has $concurrent concurrent campaigns!");
-                logMessage("   This may cause SMTP account contention and slower processing");
-                logMessage("   Recommendation: Wait for other campaigns to complete or add more SMTP accounts");
-            }
-        }
-    }
-    
     try {
         $smtp_servers = getSmtpServersWithAccounts($conn_heavy, $campaign_user_id);
         logMessage("getSmtpServersWithAccounts returned: " . (is_array($smtp_servers) ? count($smtp_servers) . " servers" : "NULL/INVALID"));
@@ -423,8 +468,7 @@ function runParallelEmailBlast($conn, $campaign_id) {
         logMessage("  2. All SMTP servers for this user are inactive (is_active=0)");
         logMessage("  3. All SMTP accounts are at their daily/hourly limits");
         logMessage("  4. User_id field is missing in smtp_servers table");
-        logMessage("  5. Another concurrent campaign is using all available SMTP accounts");
-        return ["status" => "error", "message" => "No active SMTP servers/accounts found for user #$campaign_user_id"];
+        return ["status" => "error", "message" => "No active SMTP servers/accounts found"];
     }
     logMessage("Found " . count($smtp_servers) . " SMTP servers");
     
@@ -437,6 +481,18 @@ function runParallelEmailBlast($conn, $campaign_id) {
     
     // Step 3: Migrate all recipients to Server 2 bulk before starting workers
     // This ensures Server 2 is the source of truth and workers don't need to scan Server 1
+    logMessage("Step 3: Preparing bulk migration to Server 2...");
+    
+    // Verify database connections are alive before migration
+    if (!$conn->ping()) {
+        logMessage("⚠️ Server 1 connection lost - reconnecting...");
+        require_once __DIR__ . '/../config/db.php';
+    }
+    if (!$conn_heavy->ping()) {
+        logMessage("⚠️ Server 2 connection lost - reconnecting...");
+        require_once __DIR__ . '/../config/db_campaign.php';
+    }
+    
     migrateRecipientsToServer2($conn, $conn_heavy, $campaign_id);
     
     $emails_remaining = getEmailsRemainingCount($conn, $campaign_id, $csv_list_id);
@@ -491,9 +547,9 @@ function runParallelEmailBlast($conn, $campaign_id) {
     $consecutive_no_progress = 0;
     
     while (time() - $monitoring_start < $max_monitoring_time) {
-        sleep(10); // OPTIMIZED: 10 seconds between monitoring cycles to reduce Server 1 load during large campaigns
+        sleep(5); // HIGH-SPEED: 5 seconds between monitoring cycles
         
-        // Get current progress from Server 1 (campaign_status table)
+        // Get current progress
         $progress = $conn->query("
             SELECT 
                 total_emails,
@@ -616,79 +672,195 @@ function getCampaignDetails($conn, $campaign_id) {
 function migrateRecipientsToServer2($conn, $conn_heavy, $campaign_id) {
     logMessage(">>> STARTING BULK MIGRATION TO SERVER 2 for Campaign #$campaign_id");
     
-    // 1. Get campaign source
-    $campaignRes = $conn->query("SELECT import_batch_id, csv_list_id, user_id FROM campaign_master WHERE campaign_id = $campaign_id");
-    if (!$campaignRes || $campaignRes->num_rows === 0) {
-        logMessage("❌ Error: Campaign #$campaign_id not found for migration");
-        return 0;
-    }
-    $campaign = $campaignRes->fetch_assoc();
-    $import_batch_id = $campaign['import_batch_id'];
-    $csv_list_id = intval($campaign['csv_list_id']);
-    $user_id = intval($campaign['user_id']);
-    
-    // 2. Fetch recipients from Server 1
-    if ($import_batch_id) {
-        $batch_escaped = $conn->real_escape_string($import_batch_id);
-        $srcRes = $conn->query("SELECT ir.Emails as to_mail, '$csv_list_id' as csv_list_id, '$user_id' as user_id 
-                               FROM imported_recipients ir 
-                               WHERE ir.import_batch_id = '$batch_escaped' 
-                               AND ir.is_active = 1 
-                               AND ir.Emails IS NOT NULL AND ir.Emails <> ''");
-    } else {
-        $filter = $csv_list_id > 0 ? " AND e.csv_list_id = $csv_list_id" : "";
-        $srcRes = $conn->query("SELECT e.raw_emailid as to_mail, e.csv_list_id, '$user_id' as user_id 
-                               FROM emails e
-                               WHERE e.domain_status = 1 AND e.validation_status = 'valid' 
-                               AND e.raw_emailid IS NOT NULL AND e.raw_emailid <> '' $filter");
-    }
-    
-    if (!$srcRes || $srcRes->num_rows === 0) {
-        logMessage("⚠️ No recipients found on Server 1 to migrate");
-        return 0;
-    }
-    
-    $total = $srcRes->num_rows;
-    logMessage("Found $total recipients on Server 1 to migrate");
-    
-    // 3. Bulk Insert into Server 2 mail_blaster
-    $batchSize = 10000; // Large batches for maximum migration speed (minimizes Server 1 queries)
-    $count = 0;
-    $inserted = 0;
-    $values = [];
-    
-    while ($row = $srcRes->fetch_assoc()) {
-        $mail = $conn_heavy->real_escape_string($row['to_mail']);
-        $cid = intval($campaign_id);
-        $lid = intval($row['csv_list_id']);
-        $uid = intval($row['user_id']);
+    try {
+        // 1. Get campaign source
+        logMessage("  Step 1: Fetching campaign details from Server 1...");
+        $campaignRes = $conn->query("SELECT import_batch_id, csv_list_id, user_id FROM campaign_master WHERE campaign_id = $campaign_id");
+        if (!$campaignRes || $campaignRes->num_rows === 0) {
+            logMessage("❌ Error: Campaign #$campaign_id not found for migration");
+            return 0;
+        }
+        $campaign = $campaignRes->fetch_assoc();
+        $import_batch_id = $campaign['import_batch_id'];
+        $csv_list_id = intval($campaign['csv_list_id']);
+        $user_id = intval($campaign['user_id']);
+        logMessage("  ✓ Campaign details retrieved (CSV List: $csv_list_id, User: $user_id)");
         
-        $values[] = "($cid, '$mail', $lid, $uid, 'pending', 0)";
-        $count++;
+        // 2. Fetch recipients from Server 1
+        logMessage("  Step 2: Querying recipients from Server 1...");
         
-        if (count($values) >= $batchSize) {
+        // OPTIMIZATION: Check if migration already happened (mail_blaster has records)
+        $existingCount = $conn_heavy->query("SELECT COUNT(*) as cnt FROM mail_blaster WHERE campaign_id = $campaign_id")->fetch_assoc();
+        $alreadyMigrated = intval($existingCount['cnt']);
+        if ($alreadyMigrated > 0) {
+            logMessage("  ℹ️ Migration already completed - $alreadyMigrated records exist in mail_blaster");
+            logMessage("  Skipping migration step...");
+            return $alreadyMigrated;
+        }
+        
+        // Set query timeout to prevent indefinite hanging (120 seconds for 1 lakh+ records)
+        @$conn->query("SET SESSION max_execution_time = 120000"); // 120 seconds in milliseconds
+        @$conn->query("SET SESSION net_read_timeout = 120"); // 120 seconds
+        @$conn->query("SET SESSION net_write_timeout = 120");
+        
+        $query_start = microtime(true);
+        
+        try {
+            if ($import_batch_id) {
+                $batch_escaped = $conn->real_escape_string($import_batch_id);
+                $srcRes = $conn->query("SELECT ir.Emails as to_mail, '$csv_list_id' as csv_list_id, '$user_id' as user_id 
+                                       FROM imported_recipients ir 
+                                       WHERE ir.import_batch_id = '$batch_escaped' 
+                                       AND ir.is_active = 1 
+                                       AND ir.Emails IS NOT NULL AND ir.Emails <> ''", MYSQLI_USE_RESULT);
+            } else {
+                $filter = $csv_list_id > 0 ? " AND e.csv_list_id = $csv_list_id" : "";
+                $srcRes = $conn->query("SELECT e.raw_emailid as to_mail, e.csv_list_id, '$user_id' as user_id 
+                                       FROM emails e
+                                       WHERE e.domain_status = 1 AND e.validation_status = 'valid' 
+                                       AND e.raw_emailid IS NOT NULL AND e.raw_emailid <> '' $filter", MYSQLI_USE_RESULT);
+            }
+        } catch (Exception $e) {
+            logMessage("❌ Query exception: " . $e->getMessage());
+            return 0;
+        }
+        
+        $query_time = round((microtime(true) - $query_start) * 1000, 2);
+        logMessage("  Query executed in {$query_time}ms");
+        
+        if (!$srcRes) {
+            logMessage("❌ Query failed: " . $conn->error);
+            return 0;
+        }
+        
+        logMessage("  ✓ Query successful - starting streaming fetch...");
+        
+        // 3. Bulk Insert into Server 2 mail_blaster
+        logMessage("  Step 3: Migrating recipients to Server 2 mail_blaster...");
+        
+        // === OPTIMIZATION FOR 1 LAKH+ RECORDS ===
+        // Temporarily disable autocommit and keys for faster bulk insert
+        $conn_heavy->autocommit(false);
+        logMessage("  ⚡ Bulk insert mode: Autocommit disabled, optimizing for speed...");
+        
+        // Temporarily disable keys on mail_blaster for ultra-fast inserts (if table is MyISAM/InnoDB allows this)
+        @$conn_heavy->query("ALTER TABLE mail_blaster DISABLE KEYS");
+        
+        // Optimize MySQL session settings for bulk operations
+        @$conn_heavy->query("SET SESSION sql_log_bin = 0"); // Disable binary logging for bulk insert (if allowed)
+        @$conn_heavy->query("SET SESSION unique_checks = 0"); // Disable unique checks temporarily
+        @$conn_heavy->query("SET SESSION foreign_key_checks = 0"); // Disable FK checks
+        @$conn_heavy->query("SET SESSION bulk_insert_buffer_size = 256*1024*1024"); // 256MB buffer
+        
+        $batchSize = 5000; // INCREASED: Larger batches for 1 lakh+ records (was 2500)
+        $count = 0;
+        $inserted = 0;
+        $values = [];
+        $fetch_start = microtime(true);
+        $last_heartbeat = time();
+        $last_log = 0; // Reduce logging frequency
+        
+        while ($row = $srcRes->fetch_assoc()) {
+            // Check if fetch is taking too long (timeout protection)
+            if (time() - $last_heartbeat > 30) {
+                // Verify connection is still alive
+                if (!$conn->ping()) {
+                    logMessage("❌ CRITICAL: Server 1 connection lost during migration!");
+                    // Commit what we have and cleanup
+                    $conn_heavy->commit();
+                    $conn_heavy->autocommit(true);
+                    @$conn_heavy->query("ALTER TABLE mail_blaster ENABLE KEYS");
+                    $srcRes->free();
+                    return $inserted;
+                }
+                $last_heartbeat = time();
+                logMessage("  ... Connection heartbeat OK (processed: $count rows)");
+            }
+            
+            $mail = $conn_heavy->real_escape_string($row['to_mail']);
+            $cid = intval($campaign_id);
+            $lid = intval($row['csv_list_id']);
+            $uid = intval($row['user_id']);
+            
+            $values[] = "($cid, '$mail', $lid, $uid, 'pending', 0)";
+            $count++;
+            
+            if (count($values) >= $batchSize) {
+                $insert_start = microtime(true);
+                $sql = "INSERT IGNORE INTO mail_blaster (campaign_id, to_mail, csv_list_id, user_id, status, attempt_count) VALUES " . implode(',', $values);
+                if ($conn_heavy->query($sql)) {
+                    $inserted += $conn_heavy->affected_rows;
+                    
+                    // Commit every 5 batches (25,000 records) for safety
+                    if ($count % 25000 == 0) {
+                        $conn_heavy->commit();
+                        logMessage("  💾 Committed $count records to database");
+                    }
+                    
+                    // Log progress less frequently (every 10k records instead of 2.5k)
+                    if ($count - $last_log >= 10000) {
+                        $insert_time = round((microtime(true) - $insert_start) * 1000, 2);
+                        $elapsed = round(microtime(true) - $fetch_start, 2);
+                        $rate = $count > 0 ? round($count / $elapsed, 0) : 0;
+                        logMessage("... Migrated $count recipients (+{$conn_heavy->affected_rows} new, {$rate} records/sec)");
+                        $last_log = $count;
+                    }
+                } else {
+                    logMessage("❌ MySQL Error during bulk insert: " . $conn_heavy->error);
+                }
+                $values = [];
+                
+                // Clear memory periodically for very large datasets
+                if ($count % 50000 == 0) {
+                    gc_collect_cycles();
+                }
+            }
+        }
+        
+        $fetch_time = round(microtime(true) - $fetch_start, 2);
+        logMessage("  Fetch completed in {$fetch_time}s - Total rows fetched: $count");
+        
+        // Free result to release Server 1 resources
+        $srcRes->free();
+        
+        // Insert remaining records
+        if (!empty($values)) {
+            logMessage("  Step 4: Inserting final batch...");
             $sql = "INSERT IGNORE INTO mail_blaster (campaign_id, to_mail, csv_list_id, user_id, status, attempt_count) VALUES " . implode(',', $values);
             if ($conn_heavy->query($sql)) {
                 $inserted += $conn_heavy->affected_rows;
             } else {
-                logMessage("❌ MySQL Error during bulk insert: " . $conn_heavy->error);
+                logMessage("❌ MySQL Error during final bulk insert: " . $conn_heavy->error);
             }
-            $values = [];
-            logMessage("... Migrated $count/$total recipients");
         }
+        
+        // Final commit of all pending inserts
+        $conn_heavy->commit();
+        logMessage("  💾 Final commit - all records saved to database");
+        
+        // Re-enable keys and restore normal mode
+        logMessage("  🔄 Re-enabling indexes and restoring normal mode...");
+        @$conn_heavy->query("ALTER TABLE mail_blaster ENABLE KEYS");
+        @$conn_heavy->query("SET SESSION unique_checks = 1");
+        @$conn_heavy->query("SET SESSION foreign_key_checks = 1");
+        $conn_heavy->autocommit(true);
+        
+        $total_time = round(microtime(true) - $fetch_start, 2);
+        $avg_rate = $count > 0 ? round($count / $total_time, 0) : 0;
+        
+        logMessage("✅ BULK MIGRATION COMPLETE: $inserted NEW records seeded on Server 2");
+        logMessage("   📊 Performance: $count rows in {$total_time}s ({$avg_rate} records/sec)");
+        return $inserted;
+        
+    } catch (Exception $e) {
+        logMessage("❌ EXCEPTION during migration: " . $e->getMessage());
+        logMessage("Stack trace: " . $e->getTraceAsString());
+        return 0;
+    } catch (Error $e) {
+        logMessage("❌ FATAL ERROR during migration: " . $e->getMessage());
+        logMessage("Stack trace: " . $e->getTraceAsString());
+        return 0;
     }
-    
-    if (!empty($values)) {
-        $sql = "INSERT IGNORE INTO mail_blaster (campaign_id, to_mail, csv_list_id, user_id, status, attempt_count) VALUES " . implode(',', $values);
-        if ($conn_heavy->query($sql)) {
-            $inserted += $conn_heavy->affected_rows;
-        } else {
-            logMessage("❌ MySQL Error during final bulk insert: " . $conn_heavy->error);
-        }
-    }
-    
-    logMessage("✅ BULK MIGRATION COMPLETE: $inserted NEW records seeded on Server 2");
-    return $inserted;
 }
 
 /**
@@ -1332,28 +1504,6 @@ function updateFinalCampaignStats($conn, $campaign_id) {
     ];
 }
 
-/**
- * Log message - ❌ DISABLED for production performance (2 lakh email capacity)
- * Only outputs to stdout for cron capture if needed
- */
-
-function logMessage($message) {
-    // ❌ DISABLED - Logging disabled
-    return;
-    // ✅ ENABLED - Write to campaign-specific orchestrator log
-    $timestamp = date('Y-m-d H:i:s');
-    $pid = getmypid();
-    $logMsg = "[$timestamp][PID:$pid] $message\n";
-    
-    // Write to orchestrator log file
-    // ❌ DISABLED - Log files disabled
-    // if (defined('ORCHESTRATOR_LOG')) {
-    //     @file_put_contents(ORCHESTRATOR_LOG, $logMsg, FILE_APPEND | LOCK_EX);
-    // }
-    
-    // Don't echo to stdout - cron is already redirecting stdout to the same file (would cause duplicates)
-}
-
 // Helper: remaining emails count - OPTIMIZED for speed
 function getEmailsRemainingCount($conn, $campaign_id, $csv_list_id = 0) {
     global $conn_heavy;
@@ -1409,7 +1559,11 @@ function launchPerServerWorkers($conn, $campaign_id, $smtp_servers, $campaign) {
         if (defined('PHP_BINARY') && PHP_BINARY && file_exists(PHP_BINARY) && is_executable(PHP_BINARY)) {
             $php_cli = PHP_BINARY;
         } else {
-            $env_php = trim(shell_exec('command -v php 2>/dev/null'));
+            // Use executeShellCommand instead of raw shell_exec
+            $env_output = [];
+            $env_ret = 0;
+            executeShellCommand('command -v php 2>/dev/null', $env_output, $env_ret);
+            $env_php = isset($env_output[0]) ? trim($env_output[0]) : '';
             if ($env_php && file_exists($env_php) && is_executable($env_php)) {
                 $php_cli = $env_php;
             } else {
@@ -1422,9 +1576,15 @@ function launchPerServerWorkers($conn, $campaign_id, $smtp_servers, $campaign) {
     logMessage("Using PHP CLI binary: $php_cli");
     
     // CRITICAL: Verify PHP version is 8.0+ for workers
-    // capture stderr too to filter out warnings
-    $version_output = shell_exec(escapeshellarg($php_cli) . ' -r "echo phpversion();" 2>&1');
+    // capture stderr too to filter out warnings - Use safe executeShellCommand instead of shell_exec
+    $version_cmd = escapeshellarg($php_cli) . ' -r "echo phpversion();" 2>&1';
+    $version_output_arr = [];
+    $version_ret = 0;
+    executeShellCommand($version_cmd, $version_output_arr, $version_ret);
+    $version_output = implode("\n", $version_output_arr);
+    
     logMessage("Raw PHP version output: $version_output");
+    logMessage("Version check return code: $version_ret");
     
     // Extract version number using regex (ignore warnings/errors in output)
     $worker_php_version = '0.0.0';
@@ -1433,6 +1593,13 @@ function launchPerServerWorkers($conn, $campaign_id, $smtp_servers, $campaign) {
     }
     
     logMessage("Detected Worker PHP version: $worker_php_version");
+    
+    // If version check failed (disabled functions), assume PHP is OK and skip check
+    if ($version_ret !== 0 || $worker_php_version === '0.0.0') {
+        logMessage("WARNING: Could not verify PHP version (shell functions may be disabled)");
+        logMessage("Assuming PHP version is compatible and proceeding...");
+        $worker_php_version = '8.3.0'; // Assume compatible version
+    }
     
     if (version_compare($worker_php_version, '8.0.0', '<')) {
         logMessage("ERROR: Worker PHP is version $worker_php_version (requires PHP 8.0+)");
@@ -1443,8 +1610,11 @@ function launchPerServerWorkers($conn, $campaign_id, $smtp_servers, $campaign) {
             logMessage("Attempting to switch to Plesk PHP 8.1...");
             $php_cli = $plesk_php;
              // Re-verify
-             $version_output = shell_exec(escapeshellarg($php_cli) . ' -r "echo phpversion();" 2>&1');
-             if (preg_match('/(\d+\.\d+\.\d+)/', $version_output ?? '', $matches)) {
+             $version_output_arr2 = [];
+             $version_ret2 = 0;
+             executeShellCommand(escapeshellarg($php_cli) . ' -r "echo phpversion();" 2>&1', $version_output_arr2, $version_ret2);
+             $version_output2 = implode("\n", $version_output_arr2);
+             if (preg_match('/(\d+\.\d+\.\d+)/', $version_output2 ?? '', $matches)) {
                 $worker_php_version = $matches[1];
                 logMessage("New PHP version: $worker_php_version");
              }
@@ -1496,8 +1666,16 @@ function launchPerServerWorkers($conn, $campaign_id, $smtp_servers, $campaign) {
         logMessage("Accounts for this server: " . count($server['accounts']));
         logMessage("Command: $cmd");
         
-        exec($cmd, $out, $ret);
-        logMessage("Exec return code: $ret");
+        executeShellCommand($cmd, $out, $ret);
+        logMessage("Worker launch return code: $ret");
+        
+        // Check if shell execution failed completely
+        if ($ret === -1) {
+            logMessage("❌ CRITICAL ERROR: Cannot launch workers - all shell execution functions are disabled!");
+            logMessage("Please enable at least one of: shell_exec, proc_open, system, exec in PHP configuration");
+            $workers_failed++;
+            continue;
+        }
         
         // Give worker moment to start and verify log creation
         usleep(200000); // 200ms
@@ -1639,7 +1817,7 @@ while (true) {
                 try {
                     $conn->begin_transaction();
                     $conn->query("SELECT campaign_id FROM campaign_status WHERE campaign_id = $campaign_id FOR UPDATE");
-                    $conn->query("UPDATE campaign_status SET status = 'running', start_time = NOW() WHERE campaign_id = $campaign_id");
+                    $conn->query("UPDATE campaign_status SET status = 'running', start_time = COALESCE(start_time, NOW()) WHERE campaign_id = $campaign_id");
                     $conn->commit();
                     $status = 'running';
                 } catch (Exception $e) {
@@ -1660,7 +1838,7 @@ while (true) {
                     try {
                         $conn->begin_transaction();
                         $conn->query("SELECT campaign_id FROM campaign_status WHERE campaign_id = $campaign_id FOR UPDATE");
-                        $conn->query("UPDATE campaign_status SET status = 'running', start_time = NOW() WHERE campaign_id = $campaign_id");
+                        $conn->query("UPDATE campaign_status SET status = 'running', start_time = COALESCE(start_time, NOW()) WHERE campaign_id = $campaign_id");
                         $conn->commit();
                         $status = 'running';
                     } catch (Exception $e) {

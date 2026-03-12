@@ -33,14 +33,11 @@ $currentServerIp = gethostbyname(gethostname());
 $isServer1 = ($currentServerIp === $server1_ip || @file_exists('/var/www/vhosts/payrollsoft.in'));
 $isServer2 = ($currentServerIp === $server2_ip || @file_exists('/var/www/vhosts/relyonmail.xyz'));
 
-// Auto-detect: If running locally (XAMPP), default to Server 1 behavior
-if (!$isServer1 && !$isServer2) {
-    $isServer1 = true; // Local dev connects to remote Server 1
-}
+// $isServer1/$isServer2 remain false when neither matches → local dev path used below
 
 // Log server detection for verification
 if (php_sapi_name() === 'cli') {
-    $server_location = $isServer1 ? 'SERVER 1' : ($isServer2 ? 'SERVER 2' : 'UNKNOWN');
+    $server_location = $isServer1 ? 'SERVER 1' : ($isServer2 ? 'SERVER 2' : 'LOCALHOST');
     error_log("[DB] Running on: $server_location (IP: $currentServerIp)");
 }
 
@@ -68,8 +65,18 @@ if ($isProduction) {
             error_log("[DB] SERVER 2 detected → Connecting to SERVER 1 remotely at 174.141.233.174");
         }
     }
+} elseif (!$isServer1 && !$isServer2) {
+    // LOCAL DEVELOPMENT (XAMPP/LAMPP) - 127.0.0.1 forces TCP; 'localhost' uses
+    // the system Unix socket which differs from LAMPP's socket path.
+    $dbConfig = [
+        'host' => '127.0.0.1',
+        'username' => 'root',
+        'password' => '',
+        'name' => 'CRM',
+        'port' => 3306
+    ];
 } else {
-    // LOCAL DEVELOPMENT (XAMPP) - connect remotely to Server 1 DB
+    // Server 1 remote dev or fallback - connect remotely to Server 1 DB
     $dbConfig = [
         'host' => '174.141.233.174',  // Remote Server 1 DB
         'username' => 'email_id',
@@ -109,8 +116,15 @@ if (!$conn) {
 // Set connection timeout BEFORE connecting
 if ($isCampaignProcess) {
     $conn->options(MYSQLI_OPT_CONNECT_TIMEOUT, 3); // Faster timeout for background
+    $conn->options(MYSQLI_OPT_READ_TIMEOUT, 120); // Increased to 120s for 1 lakh+ records (was 60s)
 } else {
     $conn->options(MYSQLI_OPT_CONNECT_TIMEOUT, 5); // Normal for web
+    $conn->options(MYSQLI_OPT_READ_TIMEOUT, 30); // Normal timeout for web
+}
+
+// Enable compression for remote connections (Server 2 → Server 1)
+if ($isServer2 && !$isServer1) {
+    $conn->options(MYSQLI_CLIENT_COMPRESS, true);
 }
 
 // Now connect
@@ -169,9 +183,22 @@ if ($isCampaignProcess) {
         // Ignore if not supported
     }
     
-    // INCREASED to 10 seconds to handle high concurrency (was 1 second - too short!)
+    // OPTIMIZED: 5 second lock timeout - prevents deadlocks without being too aggressive
     try {
-        $conn->query("SET SESSION innodb_lock_wait_timeout = 10"); // Wait up to 10 seconds with retry logic
+        $conn->query("SET SESSION innodb_lock_wait_timeout = 5"); // Wait up to 5 seconds
+    } catch (mysqli_sql_exception $e) {
+        // Ignore if not supported
+    }
+    
+    // CRITICAL: Shorter wait/interactive timeouts to auto-close idle connections
+    try {
+        $conn->query("SET SESSION wait_timeout = 7200"); // 2 hour idle timeout for workers (was 3 min — too short!)
+    } catch (mysqli_sql_exception $e) {
+        // Ignore if not supported
+    }
+    
+    try {
+        $conn->query("SET SESSION interactive_timeout = 7200"); // 2 hour idle timeout
     } catch (mysqli_sql_exception $e) {
         // Ignore if not supported
     }
@@ -191,18 +218,6 @@ if ($isCampaignProcess) {
         }
     }
     
-    try {
-        $conn->query("SET SESSION wait_timeout = 300"); // 5 minute idle timeout
-    } catch (mysqli_sql_exception $e) {
-        // Ignore if not supported
-    }
-    
-    try {
-        $conn->query("SET SESSION interactive_timeout = 300");
-    } catch (mysqli_sql_exception $e) {
-        // Ignore if not supported
-    }
-    
     // max_execution_time is MySQL 5.7+ only, not available in MariaDB
     try {
         $conn->query("SET SESSION max_execution_time = 30000"); // 30 second query timeout
@@ -219,20 +234,20 @@ if ($isCampaignProcess) {
 } else {
     // Web/API requests: HIGH priority, SHORT timeout to prevent frontend freeze
     try {
-        // CRITICAL: 2 second timeout prevents frontend freezing when workers hold locks
-        $conn->query("SET SESSION innodb_lock_wait_timeout = 2"); // Wait max 2 seconds (was 15 - too long!)
+        // CRITICAL: 1 second timeout prevents frontend freezing when workers hold locks
+        $conn->query("SET SESSION innodb_lock_wait_timeout = 1"); // Wait max 1 second for locks
     } catch (mysqli_sql_exception $e) {
         // Ignore if not supported
     }
     
     try {
-        $conn->query("SET SESSION wait_timeout = 300"); // 5 minute idle timeout
+        $conn->query("SET SESSION wait_timeout = 600"); // 10 minute idle timeout for web
     } catch (mysqli_sql_exception $e) {
         // Ignore if not supported
     }
     
     try {
-        $conn->query("SET SESSION interactive_timeout = 300");
+        $conn->query("SET SESSION interactive_timeout = 600"); // 10 minute for web
     } catch (mysqli_sql_exception $e) {
         // Ignore if not supported
     }
@@ -250,4 +265,39 @@ try {
     $conn->query("SET time_zone = '+05:30'");
 } catch (mysqli_sql_exception $e) {
     // Ignore if not supported
+}
+
+// === CONNECTION CLEANUP: Prevent "too many connections" errors ===
+// Automatically close connection when script ends (critical for campaign workers)
+register_shutdown_function(function() use ($conn, $isCampaignProcess) {
+    if ($conn && $conn instanceof mysqli) {
+        // Close connection to free up MySQL resources
+        try {
+            @$conn->close();
+            if ($isCampaignProcess) {
+                error_log("[DB] Campaign connection closed successfully");
+            }
+        } catch (Exception $e) {
+            // Ignore errors during shutdown
+        }
+    }
+});
+
+/**
+ * Check database connection health and reconnect if necessary
+ * Prevents "MySQL server has gone away" errors during long-running operations
+ * 
+ * @param mysqli $connection Database connection to check
+ * @param string $name Connection name for logging ('SERVER 1' or 'SERVER 2')
+ * @return bool True if connection is healthy or successfully reconnected
+ */
+if (!function_exists('ensureConnectionAlive')) {
+    function ensureConnectionAlive(&$connection, $name = 'Database') {
+        // Ping the connection to check if it's still alive
+        if (!$connection->ping()) {
+            error_log("⚠️  $name connection lost, attempting reconnect...");
+            return false;
+        }
+        return true;
+    }
 }

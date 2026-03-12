@@ -92,9 +92,20 @@ try {
     if (!$php) {
         if (defined('PHP_BINARY') && PHP_BINARY && file_exists(PHP_BINARY)) {
             $php = PHP_BINARY;
-        } else {
-            $php = trim(shell_exec('command -v php 2>/dev/null'));
+        } else if (function_exists('system')) {
+            // system() available on Server 2
+            ob_start();
+            @system('command -v php 2>/dev/null');
+            $php = trim(ob_get_clean());
             if (!$php) $php = 'php';
+        } else if (function_exists('exec')) {
+            $php_cmd_output = [];
+            @exec('command -v php 2>/dev/null', $php_cmd_output);
+            $php = isset($php_cmd_output[0]) ? trim($php_cmd_output[0]) : 'php';
+        } else if (file_exists('/opt/plesk/php/8.1/bin/php')) {
+            $php = '/opt/plesk/php/8.1/bin/php';
+        } else {
+            $php = 'php';
         }
     }
 

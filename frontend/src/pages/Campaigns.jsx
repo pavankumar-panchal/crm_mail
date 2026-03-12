@@ -179,10 +179,12 @@ const Campaigns = () => {
   }, [fetchTemplates]);
 
   // Fetch campaigns list (from CRUD endpoint to include mail_body and mail_body_preview)
-  const fetchCampaigns = React.useCallback(async () => {
-    setLoading(true);
+  const fetchCampaigns = React.useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
-      const res = await fetch(API_URL_CRUD, { 
+      // Append cache-buster to completely bypass browser GET cache
+      const fetchUrl = `${API_URL_CRUD}&_t=${Date.now()}`;
+      const res = await fetch(fetchUrl, { 
         method: 'GET',
         credentials: 'include'
       });
@@ -214,7 +216,7 @@ const Campaigns = () => {
       // Only show error for actual network/server errors
       setMessage({ type: "error", text: "Failed to load data: Network Error. Please check your connection." });
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [API_URL_CRUD]);
 
@@ -223,6 +225,20 @@ const Campaigns = () => {
     fetchTemplates();
     fetchImportBatches();
   }, [fetchCampaigns, fetchTemplates, fetchImportBatches]);
+
+  // Re-fetch whenever user switches back to this page (e.g. after deleting from Master)
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (!document.hidden) fetchCampaigns(true); // Silent fetch
+    };
+    const handleFocus = () => fetchCampaigns(true); // Silent fetch
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [fetchCampaigns]);
 
   // Handle form input
   const handleChange = (e) => {
@@ -348,6 +364,12 @@ const Campaigns = () => {
       return;
     }
     
+    // Validate: If template is selected, import batch is required
+    if (form.template_id && !form.import_batch_id) {
+      setMessage({ type: "error", text: "Please select an Import Recipients Data batch when using a template. Templates need data to merge fields like [[Name]], [[Amount]], etc." });
+      return;
+    }
+    
     // Replace localhost URLs with relative paths before sending
     const processedBody = replaceLocalhostWithRelativePaths(form.mail_body);
     
@@ -452,6 +474,12 @@ const Campaigns = () => {
   // Update campaign
   const handleUpdate = async (e) => {
     e.preventDefault();
+    
+    // Validate: If template is selected, import batch is required
+    if (form.template_id && !form.import_batch_id) {
+      setMessage({ type: "error", text: "Please select an Import Recipients Data batch when using a template. Templates need data to merge fields like [[Name]], [[Amount]], etc." });
+      return;
+    }
     
     // Replace localhost URLs with relative paths before sending
     const processedBody = replaceLocalhostWithRelativePaths(form.mail_body);
@@ -567,6 +595,8 @@ const Campaigns = () => {
         attachment: null,
         existing_attachment: data.attachment_path || null,
         images,
+        template_id: data.template_id || null,
+        import_batch_id: data.import_batch_id || null,
       });
       setEditId(null); // Clear editId so handleAdd will be used
       setAttachmentFile(null); // Clear any previous file
@@ -1151,30 +1181,37 @@ const Campaigns = () => {
                         </option>
                       ))}
                     </select>
-                    {form.template_id && (
+                    {form.template_id && !form.import_batch_id && (
+                      <div className="mt-2 p-3 bg-yellow-50 border border-yellow-300 rounded-lg">
+                        <p className="text-sm text-yellow-800">
+                          <i className="fas fa-exclamation-triangle mr-2"></i>
+                          <strong>Warning:</strong> Template selected but no Import Recipients Data chosen!
+                        </p>
+                        <p className="text-xs text-yellow-700 mt-1">
+                          <i className="fas fa-arrow-down mr-1"></i>
+                          Please select an imported data batch below or import a new Excel/CSV file.
+                        </p>
+                      </div>
+                    )}
+                    {form.template_id && form.import_batch_id && (
                       <div className="mt-2 p-3 bg-green-50 border border-green-200 rounded-lg">
                         <p className="text-sm text-green-800">
                           <i className="fas fa-check-circle mr-2"></i>
-                          <strong>Template Selected:</strong> This template will be used as the email body.
-                          It will automatically merge with CSV data fields like [[Amount]], [[Days]], [[BilledName]], etc.
-                        </p>
-                        <p className="text-xs text-green-700 mt-1">
-                          <i className="fas fa-database mr-1"></i>
-                          Make sure your CSV file has columns matching the template merge fields.
+                          <strong>Template + Import Data:</strong> Ready to merge and send!
                         </p>
                       </div>
                     )}
                     {!form.template_id && (
                       <p className="mt-2 text-sm text-gray-600">
                         <i className="fas fa-info-circle mr-1"></i>
-                        Select a template above to use pre-designed HTML with CSV data merging, or compose email body below.
+                        Select a template above to use pre-designed HTML with data merging, or compose email body below.
                       </p>
                     )}
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-900 mb-2">
                       <i className="fas fa-database mr-2 text-purple-600"></i>
-                      Import Recipients Data (Optional)
+                      Import Recipients Data {form.template_id && <span className="text-red-500">* (Required for Template)</span>}
                     </label>
                     <div className="flex gap-2">
                       <select
@@ -1448,6 +1485,7 @@ const Campaigns = () => {
                         </p>
                       )}
                     </div>
+                    {!form.template_id && (
                     <div>
                       <label className="block text-sm font-medium text-gray-900 mb-2">
                         Email Body (Use image button in toolbar to add images)
@@ -1462,6 +1500,7 @@ const Campaigns = () => {
                         />
                       </div>
                     </div>
+                    )}
                     <div>
                       <label className="block text-sm font-medium text-gray-900 mb-2">
                         Attachment (Optional)

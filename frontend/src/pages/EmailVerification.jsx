@@ -100,19 +100,34 @@ const EmailVerification = () => {
         throw new Error(data.message || data.error || 'Failed to load lists');
       }
 
-      // Transform csv_list data for email verification
-      const lists = Array.isArray(data.data) ? data.data.map(list => ({
-        id: parseInt(list.id) || 0,
-        list_name: list.list_name || 'Unknown',
-        file_name: list.list_name || 'Unknown',
-        total_emails: parseInt(list.total_emails) || 0,
-        valid_count: parseInt(list.valid_count) || 0,
-        invalid_count: parseInt(list.invalid_count) || 0,
-        failed_count: parseInt(list.failed_count) || 0,
-        status: list.status || 'pending',
-        created_at: list.created_at,
-        is_verification_list: true
-      })) : [];
+      // Transform csv_list data — use server progress_percent (computed from domain_processed)
+      const lists = Array.isArray(data.data) ? data.data.map(list => {
+        const id = parseInt(list.id) || 0;
+        const total = parseInt(list.total_emails) || 0;
+        const valid_count = parseInt(list.valid_count) || 0;
+        const invalid_count = parseInt(list.invalid_count) || 0;
+        const failed_count = parseInt(list.failed_count) || 0;
+        const processed_count = parseInt(list.processed_count) || 0;
+        // Server now provides progress_percent from actual domain_processed count per list
+        const progress_percent = typeof list.progress_percent !== 'undefined'
+          ? Math.min(100, Math.max(0, Number(list.progress_percent)))
+          : (total > 0 ? Math.round(((valid_count + invalid_count + failed_count) / total) * 100) : 0);
+
+        return {
+          id,
+          list_name: list.list_name || 'Unknown',
+          file_name: list.file_name || list.list_name || 'Unknown',
+          total_emails: total,
+          valid_count,
+          invalid_count,
+          failed_count,
+          processed_count,
+          status: list.status || 'pending',
+          created_at: list.created_at,
+          is_verification_list: true,
+          progress_percent
+        };
+      }) : [];
 
       console.log('✅ Transformed lists:', lists);
       console.log('✅ Setting state with', lists.length, 'lists');
@@ -173,6 +188,17 @@ const EmailVerification = () => {
     return () => clearInterval(refreshInterval);
   }, [lists]);
 
+  // Ensure current page is valid when lists, rowsPerPage or search changes
+  useEffect(() => {
+    const filteredTotal = lists.filter(list =>
+      list.list_name.toLowerCase().includes(listPagination.search.toLowerCase())
+    ).length;
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / listPagination.rowsPerPage));
+    if (listPagination.page > totalPages) {
+      setListPagination(prev => ({ ...prev, page: 1 }));
+    }
+  }, [lists, listPagination.rowsPerPage, listPagination.search]);
+
   // Silent fetch - updates data without loading spinner
   const fetchListsSilently = async () => {
     try {
@@ -194,18 +220,31 @@ const EmailVerification = () => {
         return; // Silently fail
       }
 
-      const newLists = Array.isArray(data.data) ? data.data.map(list => ({
-        id: parseInt(list.id) || 0,
-        list_name: list.list_name || 'Unknown',
-        file_name: list.list_name || 'Unknown',
-        total_emails: parseInt(list.total_emails) || 0,
-        valid_count: parseInt(list.valid_count) || 0,
-        invalid_count: parseInt(list.invalid_count) || 0,
-        failed_count: parseInt(list.failed_count) || 0,
-        status: list.status || 'pending',
-        created_at: list.created_at,
-        is_verification_list: true
-      })) : [];
+      const newLists = Array.isArray(data.data) ? data.data.map(list => {
+        const id = parseInt(list.id) || 0;
+        const total = parseInt(list.total_emails) || 0;
+        const valid_count = parseInt(list.valid_count) || 0;
+        const invalid_count = parseInt(list.invalid_count) || 0;
+        const failed_count = parseInt(list.failed_count) || 0;
+        const processed_count = parseInt(list.processed_count) || 0;
+        const progress_percent = typeof list.progress_percent !== 'undefined'
+          ? Math.min(100, Math.max(0, Number(list.progress_percent)))
+          : (total > 0 ? Math.round(((valid_count + invalid_count + failed_count) / total) * 100) : 0);
+        return {
+          id,
+          list_name: list.list_name || 'Unknown',
+          file_name: list.file_name || list.list_name || 'Unknown',
+          total_emails: total,
+          valid_count,
+          invalid_count,
+          failed_count,
+          processed_count,
+          status: list.status || 'pending',
+          created_at: list.created_at,
+          is_verification_list: true,
+          progress_percent
+        };
+      }) : [];
 
       // Only update if data actually changed
       setLists(prevLists => {
@@ -287,7 +326,19 @@ const EmailVerification = () => {
         
         // Add new list to the state immediately for instant UI update
         if (data.data?.list_details) {
-          setLists(prevLists => [data.data.list_details, ...prevLists]);
+          const detail = data.data.list_details;
+          const id = parseInt(detail.id) || data.data.csv_list_id || 0;
+          const normalized = {
+            ...detail,
+            id,
+            total_emails: parseInt(detail.total_emails) || data.data.total_emails || 0,
+            valid_count: 0,
+            invalid_count: 0,
+            failed_count: 0,
+            status: detail.status || 'running',
+            progress_percent: 0,
+          };
+          setLists(prevLists => [normalized, ...prevLists]);
         }
         
         // Also refresh from server to ensure sync
@@ -552,6 +603,15 @@ const EmailVerification = () => {
 
   // Unused variable for commented JSX
   const _failedCount = lists.filter((list) => list.domain_status === 2).length;
+
+  // Pagination: filter then slice to correct page
+  const filteredLists = lists.filter((list) =>
+    list.list_name.toLowerCase().includes(listPagination.search.toLowerCase())
+  );
+  const filteredTotal = filteredLists.length;
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / listPagination.rowsPerPage));
+  const listStartIdx = (listPagination.page - 1) * listPagination.rowsPerPage;
+  const pagedLists = filteredLists.slice(listStartIdx, listStartIdx + listPagination.rowsPerPage);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50">
@@ -927,33 +987,59 @@ const EmailVerification = () => {
                   </td>
                 </tr>
               ) : (
-                // Filter lists by list name (case-insensitive)
-                lists
-                  .filter((list) =>
-                    list.list_name
-                      .toLowerCase()
-                      .includes(listPagination.search.toLowerCase())
-                  )
-                  .map((list, index) => (
+                // Render only the current page of filtered lists
+                pagedLists.map((list, index) => {
+                    const isProcessing = ["running", "pending", "processing"].includes(list.status);
+                    const total = Number(list.total_emails) || 0;
+                    // Use server-supplied processed_count (domain_processed=1 per list) for accurate X/Y display
+                    const processedCount = Number(list.processed_count) || 0;
+                    // Use server progress_percent (domain_processed based) — accurate, no fake counts
+                    const percent = Number(list.progress_percent) || 0;
+
+                    return (
                     <tr
                       key={list.id}
                       className="hover:bg-gray-50 transition-colors"
                     >
                       <td className="px-3 sm:px-6 py-3 sm:py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                        {(listPagination.page - 1) * listPagination.rowsPerPage + index + 1}
+                        {listStartIdx + index + 1}
                       </td>
                       <td className="px-3 sm:px-6 py-3 sm:py-4 text-sm text-gray-900">
                         <div className="max-w-xs truncate">{list.list_name}</div>
                       </td>
                       <td className="px-3 sm:px-6 py-3 sm:py-4 whitespace-nowrap">
-                        <span
-                          className={`px-2.5 py-0.5 inline-flex text-xs leading-5 font-semibold rounded-full ${statusBadgeColor(
-                            list.status
-                          )}`}
-                        >
-                          {list.status.charAt(0).toUpperCase() +
-                            list.status.slice(1)}
-                        </span>
+                        <div>
+                          <span
+                            className={`px-2.5 py-0.5 inline-flex text-xs leading-5 font-semibold rounded-full ${statusBadgeColor(
+                              list.status
+                            )}`}
+                          >
+                            {list.status.charAt(0).toUpperCase() +
+                              list.status.slice(1)}
+                          </span>
+
+                          {(isProcessing) && (
+                            <div className="mt-2">
+                              <div className="w-36 h-2 bg-gray-200 rounded overflow-hidden">
+                                <div
+                                  className="h-full rounded bg-gradient-to-r from-purple-600 to-blue-600"
+                                  style={{ width: `${Math.min(100, percent)}%`, transition: 'width 0.6s ease' }}
+                                />
+                              </div>
+                              <div className="flex items-center gap-2 text-xs text-gray-500 mt-1">
+                                {percent === 0 ? (
+                                  <span className="text-amber-500 font-medium">Waiting to start…</span>
+                                ) : (
+                                  <>
+                                    <span>{processedCount.toLocaleString()}/{total.toLocaleString()}</span>
+                                    <span>•</span>
+                                    <span>{percent}%</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 sm:px-6 py-3 sm:py-4 whitespace-nowrap text-xs sm:text-sm text-gray-500">
                         {list.total_emails} <span className="hidden sm:inline">total</span>
@@ -971,7 +1057,8 @@ const EmailVerification = () => {
                         <div className="flex flex-wrap gap-1.5 sm:gap-2">
                         <button
                           onClick={() => setExpandedListId(list.id)}
-                          className="text-blue-600 hover:text-blue-800 transition-all flex items-center text-xs sm:text-sm px-3 py-2 rounded-lg hover:bg-blue-50 font-medium shadow-sm hover:shadow-md"
+                          disabled={isProcessing}
+                          className="text-blue-600 hover:text-blue-800 transition-all flex items-center text-xs sm:text-sm px-3 py-2 rounded-lg hover:bg-blue-50 font-medium shadow-sm hover:shadow-md disabled:opacity-60 disabled:pointer-events-none"
                         >
                           <svg
                             className="w-4 h-4 mr-1.5"
@@ -996,7 +1083,8 @@ const EmailVerification = () => {
                         </button>
                         <button
                           onClick={() => exportEmails("valid", list.id)}
-                          className="text-green-600 hover:text-green-800 transition-all flex items-center px-3 py-2 rounded-lg hover:bg-green-50 font-medium shadow-sm hover:shadow-md"
+                          disabled={isProcessing}
+                          className="text-green-600 hover:text-green-800 transition-all flex items-center px-3 py-2 rounded-lg hover:bg-green-50 font-medium shadow-sm hover:shadow-md disabled:opacity-60 disabled:pointer-events-none"
                         >
                           <svg
                             className="w-4 h-4 mr-1.5"
@@ -1015,7 +1103,8 @@ const EmailVerification = () => {
                         </button>
                         <button
                           onClick={() => exportEmails("invalid", list.id)}
-                          className="text-red-600 hover:text-red-800 transition-all flex items-center px-3 py-2 rounded-lg hover:bg-red-50 font-medium shadow-sm hover:shadow-md"
+                          disabled={isProcessing}
+                          className="text-red-600 hover:text-red-800 transition-all flex items-center px-3 py-2 rounded-lg hover:bg-red-50 font-medium shadow-sm hover:shadow-md disabled:opacity-60 disabled:pointer-events-none"
                         >
                           <svg
                             className="w-4 h-4 mr-1.5"
@@ -1032,33 +1121,10 @@ const EmailVerification = () => {
                           </svg>
                           Invalid
                         </button>
-                        <button
-                          onClick={() => handleRetryFailedByList(list.id)}
-                          disabled={retryingList[list.id] || !list.failed_count}
-                          className="text-yellow-600 hover:text-yellow-800 transition-colors flex items-center border border-yellow-300 rounded px-2 py-1 disabled:opacity-60"
-                          title="Retry failed emails for this list"
-                        >
-                          <svg
-                            className={`w-4 h-4 mr-1 ${retryingList[list.id] ? "animate-spin" : ""}`}
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
-                          >
-                            <path
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              strokeWidth="2"
-                              d="M4 4v5h5M20 20v-5h-5M5.5 8.5a8 8 0 0113 0M18.5 15.5a8 8 0 01-13 0"
-                            />
-                          </svg>
-                          {retryingList[list.id]
-                            ? "Retrying..."
-                            : `Retry (${list.failed_count || 0})`}
-                        </button>
                         </div>
                       </td>
                     </tr>
-                  ))
+                  )})
               )}
             </tbody>
           </table>
@@ -1066,21 +1132,18 @@ const EmailVerification = () => {
         </div>
 
         {/* Pagination */}
-        {lists.length > 0 && (
+        {filteredTotal > 0 && (
           <div className="flex flex-col items-center justify-center mt-6 px-1 gap-2 pb-4">
             <div className="text-sm text-gray-500 mb-2">
               Showing{" "}
               <span className="font-medium">
-                {(listPagination.page - 1) * listPagination.rowsPerPage + 1}
+                {filteredTotal === 0 ? 0 : listStartIdx + 1}
               </span>{" "}
               to{" "}
               <span className="font-medium">
-                {Math.min(
-                  listPagination.page * listPagination.rowsPerPage,
-                  listPagination.total
-                )}
+                {Math.min(listStartIdx + listPagination.rowsPerPage, filteredTotal)}
               </span>{" "}
-              of <span className="font-medium">{listPagination.total}</span>{" "}
+              of <span className="font-medium">{filteredTotal}</span>{" "}
               lists
             </div>
             <div className="flex items-center gap-2">
@@ -1131,27 +1194,16 @@ const EmailVerification = () => {
               </button>
               <span className="text-sm font-bold text-gray-900">
                 Page {listPagination.page} of{" "}
-                {Math.max(
-                  1,
-                  Math.ceil(listPagination.total / listPagination.rowsPerPage)
-                )}
+                {totalPages}
               </span>
               <button
                 onClick={() =>
                   setListPagination((prev) => ({
                     ...prev,
-                    page: Math.min(
-                      Math.ceil(
-                        listPagination.total / listPagination.rowsPerPage
-                      ),
-                      prev.page + 1
-                    ),
+                    page: Math.min(totalPages, prev.page + 1),
                   }))
                 }
-                disabled={
-                  listPagination.page >=
-                  Math.ceil(listPagination.total / listPagination.rowsPerPage)
-                }
+                disabled={listPagination.page >= totalPages}
                 className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 transition-colors font-bold text-gray-900"
               >
                 <svg
@@ -1172,15 +1224,10 @@ const EmailVerification = () => {
                 onClick={() =>
                   setListPagination((prev) => ({
                     ...prev,
-                    page: Math.ceil(
-                      listPagination.total / listPagination.rowsPerPage
-                    ),
+                    page: totalPages,
                   }))
                 }
-                disabled={
-                  listPagination.page >=
-                  Math.ceil(listPagination.total / listPagination.rowsPerPage)
-                }
+                disabled={listPagination.page >= totalPages}
                 className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 transition-colors font-bold text-gray-900"
               >
                 <svg

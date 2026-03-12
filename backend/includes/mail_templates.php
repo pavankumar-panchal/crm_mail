@@ -4,6 +4,11 @@
  * Manages HTML email templates with merge fields
  */
 
+// TEMPORARY: Enable error reporting for debugging
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+ini_set('log_errors', 1);
+
 // Use centralized session configuration
 require_once __DIR__ . '/session_config.php';
 require_once __DIR__ . '/security_helpers.php';
@@ -19,6 +24,16 @@ handleCors();
 
 // Ensure user_id columns exist
 ensureUserIdColumns($conn);
+
+// Verify database connection
+if (!isset($conn) || $conn->connect_error) {
+    http_response_code(500);
+    echo json_encode([
+        'success' => false, 
+        'error' => 'Database connection failed: ' . (isset($conn) ? $conn->connect_error : 'Connection not initialized')
+    ]);
+    exit;
+}
 
 $method = $_SERVER['REQUEST_METHOD'];
 $action = isset($_GET['action']) ? $_GET['action'] : '';
@@ -67,11 +82,18 @@ try {
             throw new Exception('Method not allowed');
     }
 } catch (Exception $e) {
-    http_response_code(400);
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    error_log("Mail Templates API Error: " . $e->getMessage() . "\nTrace: " . $e->getTraceAsString());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false, 
+        'error' => $e->getMessage(),
+        'trace' => $e->getTraceAsString()
+    ]);
 }
 
-$conn->close();
+if (isset($conn) && $conn instanceof mysqli) {
+    $conn->close();
+}
 
 /**
  * List all templates

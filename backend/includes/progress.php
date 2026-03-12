@@ -54,11 +54,11 @@ $userId = $currentUser && !isAdmin() ? intval($currentUser['id']) : null;
 try {
     // ===== EMAIL VALIDATION PROGRESS =====
     // Fast query on csv_list only (no joins)
-    // Column names: total_emails (not total_count), valid_count (not processed_count)
+    // FIXED: Progress should be valid_count + invalid_count (total processed)
     $validationQuery = "SELECT 
         COUNT(*) as pending_lists,
         SUM(CASE WHEN status != 'completed' THEN total_emails ELSE 0 END) as total_emails,
-        SUM(CASE WHEN status != 'completed' THEN valid_count ELSE 0 END) as processed_emails
+        SUM(CASE WHEN status != 'completed' THEN (valid_count + invalid_count) ELSE 0 END) as processed_emails
     FROM csv_list 
     WHERE 1=1" . ($userId ? " AND user_id = $userId" : "");
     

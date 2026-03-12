@@ -85,23 +85,12 @@ workerLog("Parsed campaign_id: $campaign_id");
 workerLog("Parsed server_config_json length: " . strlen($server_config_json));
 workerLog("Parsed campaign_json length: " . strlen($campaign_json));
 
-// Batch configuration - Optimized for high-volume campaigns (100k+ emails)
-    // ⚙️ OPTIMIZATION STRATEGY:
-    // - BATCH_SIZE 1000: Process large batches for efficiency (users can push unlimited emails)
-    // - STATUS_UPDATE_INTERVAL 500: Minimize Server 1 queries (only update every 500 emails)
-    // - BATCH_DELAY 2s: Allow system recovery after each 1000-email batch
-    // - Workers scaled per SMTP server (1 worker per server) to avoid resource contention
-    // - All heavy operations run on Server 2 (mail_blaster, SMTP accounts)
-    // - Server 1 only queried minimally for campaign status checks
-    // 🔒 MULTI-USER SUPPORT: Designed for 100+ concurrent users
-    //    - Strict user_id isolation on SMTP accounts (no account sharing between users)
-    //    - Each campaign has unique campaign_id for complete isolation
-    //    - Database locking prevents race conditions across concurrent campaigns
-    define('BATCH_SIZE', 1000); // Process 1000 emails per batch for maximum efficiency
+// Batch configuration - Optimized for 1 lakh email campaigns
+    define('BATCH_SIZE', 20); // Increased: Process 20 emails per batch (was 10)
     define('MAX_ROUNDS', 5); // Maximum 5 rounds of retries (5 attempts total)
-    define('ROUND_DELAY', 5); // 5 seconds between rounds
-    define('BATCH_DELAY', 2); // 2 second delay between batches to prevent server overload
-    define('STATUS_UPDATE_INTERVAL', 500); // Update campaign_status every 500 emails (reduce Server 1 load)
+    define('ROUND_DELAY', 1); // OPTIMIZED: 1 second between rounds (was 5s) for faster retries
+    define('BATCH_DELAY', 0.2); // OPTIMIZED: 200ms delay between batches (was 1s) = 5x faster
+    define('STATUS_UPDATE_INTERVAL', 100); // Update campaign_status every 100 emails (reduced DB load)
 
     workerLog("=== WORKER STARTED ===");
     workerLog("Campaign ID: $campaign_id");
@@ -354,12 +343,12 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         $csv_id_param = null;
         $mail_blaster_id_param = null;
         
-        // 🔥 PERFORMANCE: Increased delay to reduce DB hammering (critical for 100k+ emails)
-        // 50ms allows frontend APIs to respond without lock waits
-        usleep(50000); // 50ms - prevents DB contention during massive campaigns
+        // 🔥 PERFORMANCE: Minimal delay to reduce DB hammering
+        // 5ms provides balance between speed and DB load
+        usleep(5000); // OPTIMIZED: 5ms (was 20ms) - 4x faster claim cycle
         
-        // Check campaign existence every 1000 iterations (not every loop) to minimize Server 1 load
-        if ($loop_iter % 1000 === 1) {
+        // Check campaign existence every 500 iterations (not every loop) to reduce DB load
+        if ($loop_iter % 500 === 1) {
             $existsRes = $conn->query("SELECT 1 FROM campaign_master WHERE campaign_id = $campaign_id LIMIT 1");
             if (!$existsRes || $existsRes->num_rows === 0) {
                 workerLog("Campaign #$campaign_id deleted; worker exiting");
@@ -370,16 +359,14 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         
         // DB reconnect logic removed: on DB failure the worker should exit; cron/orchestrator will restart.
         
-        // OPTIMIZED: Reduce frequency of status checks to lower DB load during large campaigns
-        // Check every 500 iterations instead of 200 to minimize Server 1 queries
-        if ($loop_iter % 500 === 1) {
+        // CRITICAL: Check status EVERY batch instead of every 200 iterations for instant pause detection
+        if ($loop_iter % BATCH_SIZE === 1) {
             // Check campaign status - ONLY continue if status='running'
             $statusCheck = $conn->query("SELECT status FROM campaign_status WHERE campaign_id = $campaign_id");
-            workerLog("📋 Checking campaign_status on SERVER 1...");
             if ($statusCheck && $statusCheck->num_rows > 0) {
                 $currentStatus = $statusCheck->fetch_assoc()['status'];
                 if ($currentStatus !== 'running') {
-                    workerLog("Server #$server_id: Campaign status changed to '$currentStatus' (not 'running'), stopping worker (sent $send_count emails)");
+                    workerLog("Server #$server_id: 🛑 PAUSE DETECTED - Campaign status changed to '$currentStatus', stopping worker immediately (sent $send_count emails)");
                     // $campaign_status_log = __DIR__ . '/../logs/campaign_status_' . $campaign_id . '.log';
                     $stopMsg = "[" . date('Y-m-d H:i:s') . "] [Worker-Server#$server_id] 🛑 STOPPED - Status changed to '$currentStatus' (Sent: $send_count emails)\n";
                     // @file_put_contents($campaign_status_log, $stopMsg, FILE_APPEND | LOCK_EX);
@@ -394,8 +381,8 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
             }
         }
         
-        // RECOVERY: Fix orphaned records less frequently (every 1000 iterations) to reduce UPDATE query load
-        if ($loop_iter % 1000 === 1) {
+        // RECOVERY: Fix orphaned records less frequently (every 500 iterations) to reduce UPDATE query load
+        if ($loop_iter % 500 === 1) {
             workerLog("🔧 Fixing orphaned mail_blaster records on SERVER 2...");
             // CRITICAL FIX: Only fix records with status='processing' that timed out (stuck for >2 minutes)
             // DO NOT touch records with status='success' - they are already sent
@@ -524,7 +511,7 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                     } else {
                         // After 20 retries, take longer break to reduce system load
                         workerLog("Server #$server_id: $remaining emails pending. Taking 5s break to reduce DB load...");
-                        sleep(5); // 5 seconds - longer break for system health
+                        sleep(2); // OPTIMIZED: 2 seconds (was 5s) - faster recovery from no accounts
                         $consecutive_empty_claims = 0;
                         continue; // Keep trying, don't exit
                     }
@@ -540,7 +527,7 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                     if ($globalPending > 0) {
                         // Other servers are still working - wait longer to reduce DB queries
                         workerLog("Server #$server_id: Other servers still have pending emails. Waiting 5s before rechecking...");
-                        sleep(5); // Longer wait to reduce DB load during large campaigns
+                        sleep(2); // OPTIMIZED: 2 seconds (was 5s) - faster retry on no emails
                         $consecutive_empty_claims = 0;
                         continue; // Keep checking
                     }
@@ -635,16 +622,16 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                 }
             }
             
-            // 🔥 PERFORMANCE: Batch status updates every 500 emails to minimize Server 1 load
+            // 🔥 PERFORMANCE: Batch status updates every 50 emails instead of every email
             if ($send_count - $last_status_update >= STATUS_UPDATE_INTERVAL) {
                 updateCampaignStatusIncremental($conn, $campaign_id, $batch_success_count, $batch_failed_count);
                 workerLog("📊 [SERVER 1] Batch update: +$batch_success_count success, +$batch_failed_count failed (total sent: $send_count)");
                 
-                // Every 5 batch updates (2500 emails), check if campaign should be marked completed
+                // Every 5 batch updates (250 emails), check if campaign should be marked completed
                 static $batch_update_count = 0;
                 $batch_update_count++;
                 if ($batch_update_count % 5 === 0) {
-                    workerLog("🔍 Periodic completion check (every 2500 emails)...");
+                    workerLog("🔍 Periodic completion check (every 250 emails)...");
                     checkCampaignCompletion($conn, $campaign_id);
                 }
                 
@@ -656,17 +643,28 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
             $consecutive_server_failures = 0; // Reset on success
             workerLog("Server #$server_id: ✓ SUCCESS sent to $to via account #{$selected['id']} ({$selected['email']}) [total sent: $send_count]");
             
-            // Minimal delay between emails for maximum throughput in large campaigns
-            usleep(10000); // 10ms between emails - optimized for high-volume sending
+            // Small delay between emails to prevent overload
+            usleep(10000); // OPTIMIZED: 10ms between emails (was 50ms) = 5x faster sending
             
-            // After each full batch (1000 emails), pause for DB sync and system resource management
+            // Every 10 emails (BATCH_SIZE), pause for DB sync and reduce CPU load
             if ($emails_in_current_batch >= BATCH_SIZE) {
                 workerLog("Server #$server_id: ==== COMPLETED BATCH OF $emails_in_current_batch EMAILS ====");
                 workerLog("Server #$server_id: Total emails sent so far: $send_count");
+                
+                // CRITICAL: Check if campaign was paused/stopped immediately after batch
+                $statusCheckBatch = $conn->query("SELECT status FROM campaign_status WHERE campaign_id = $campaign_id");
+                if ($statusCheckBatch && $statusCheckBatch->num_rows > 0) {
+                    $batchStatus = $statusCheckBatch->fetch_assoc()['status'];
+                    if ($batchStatus !== 'running') {
+                        workerLog("Server #$server_id: 🛑 PAUSE DETECTED after batch - Campaign status is '$batchStatus', stopping immediately (sent $send_count emails)");
+                        break; // Break out of main loop
+                    }
+                }
+                
                 workerLog("Server #$server_id: Pausing for " . BATCH_DELAY . "s to reduce CPU load and allow DB sync...");
                 
-                // Pause between batches to prevent CPU/DB overload and allow system recovery
-                sleep(BATCH_DELAY); // 2 second pause between 1000-email batches
+                // Longer pause between batches to prevent CPU/DB overload
+                usleep(BATCH_DELAY * 1000000); // OPTIMIZED: 200ms (was 1s) = 5x faster batch processing
                 
                 // Force garbage collection to free memory
                 if (function_exists('gc_collect_cycles')) { 
@@ -690,10 +688,10 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                 }
             }
             
-            // Yield CPU to other processes periodically (every 50 emails instead of 5)
-            if ($send_count % 50 == 0) {
+            // Yield CPU to other processes periodically
+            if ($send_count % 5 == 0) {
                 if (function_exists('gc_collect_cycles')) { @gc_collect_cycles(); }
-                usleep(50000); // 50ms yield every 50 emails to allow frontend/other processes to run
+                usleep(100000); // 100ms yield every 5 emails
             }
         } catch (Exception $e) {
             // Ensure transaction is rolled back on any exception
@@ -764,51 +762,28 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                 $consecutive_server_failures = 0;
             }
             
-            // IMPROVED: Determine if error is retryable or permanent
-            $error_msg = $e->getMessage();
-            $is_permanent_error = false;
-            
-            // Permanent errors: recipient not found, mailbox full, invalid address, policy rejection
-            if (preg_match('/(550|551|553|554)/', $error_msg) || 
-                stripos($error_msg, 'user.*not.*found') !== false ||
-                stripos($error_msg, 'user.*unknown') !== false ||
-                stripos($error_msg, 'does.*not.*exist') !== false ||
-                stripos($error_msg, 'no.*such.*user') !== false ||
-                stripos($error_msg, 'mailbox.*full') !== false ||
-                stripos($error_msg, 'mailbox.*unavailable') !== false ||
-                stripos($error_msg, 'recipient.*rejected') !== false ||
-                stripos($error_msg, 'address.*rejected') !== false ||
-                stripos($error_msg, 'invalid.*recipient') !== false ||
-                stripos($error_msg, 'relay.*denied') !== false ||
-                stripos($error_msg, 'policy.*rejection') !== false) {
-                $is_permanent_error = true;
-            }
-            
             // Check current attempt count
-            $attemptRes = $conn_heavy->query("SELECT attempt_count FROM mail_blaster WHERE campaign_id = $campaign_id AND to_mail = '" . $conn_heavy->real_escape_string($to) . "'");
+            $attemptRes = $conn_heavy->query("SELECT COUNT(*) as cnt FROM mail_blaster WHERE campaign_id = $campaign_id AND to_mail = '" . $conn_heavy->real_escape_string($to) . "'");
             $currentAttempts = ($attemptRes && $attemptRes->num_rows > 0) ? intval($attemptRes->fetch_assoc()['attempt_count']) : 0;
             
-            if ($is_permanent_error) {
-                // Mark as permanently failed immediately (don't retry recipient errors)
-                workerLog("Server #$server_id: ✗ PERMANENT RECIPIENT ERROR to $to - Error: " . $e->getMessage());
-                workerLog("PERMANENT FAILURE (Recipient Error): $to (Account: {$selected['email']}, Error: " . $e->getMessage() . ")");
-                $csv_id_param = isset($email_csv_list_id) ? $email_csv_list_id : null;
-                recordDelivery($conn_heavy, $selected['id'], $server_id, $campaign_id, $to, 'permanent_failure', $e->getMessage(), $csv_id_param);
-                $batch_failed_count++;
-            } elseif ($currentAttempts >= 5) {
-                // Mark as permanently failed after 5 attempts for SMTP errors
+            if ($currentAttempts >= 5) {
+                // Mark as permanently failed after 5 attempts
                 workerLog("Server #$server_id: ✗ PERMANENT FAILURE to $to via account #{$selected['id']} ({$selected['email']}) after $currentAttempts attempts - Error: " . $e->getMessage());
                 workerLog("PERMANENT FAILURE: $to (Account: {$selected['email']}, Error: " . $e->getMessage() . ")");
                 $csv_id_param = isset($email_csv_list_id) ? $email_csv_list_id : null;
                 recordDelivery($conn_heavy, $selected['id'], $server_id, $campaign_id, $to, 'failed', "Max retries exceeded: " . $e->getMessage(), $csv_id_param);
-                $batch_failed_count++;
+                $batch_failed_count++; // Track for batch update
             } else {
-                // Keep as pending for retry (only for SMTP-related errors: timeouts, connections, etc.)
-                workerLog("Server #$server_id: ✗ RETRYABLE SMTP ERROR (attempt #$currentAttempts/5) to $to - Will retry. Error: " . $e->getMessage());
+                // Keep as pending for retry
+                workerLog("Server #$server_id: ✗ FAILED (attempt #$currentAttempts/5) to $to via account #{$selected['id']} ({$selected['email']}) - Will retry. Error: " . $e->getMessage());
                 workerLog("RETRYABLE FAILURE (Attempt $currentAttempts/5): $to (Account: {$selected['email']}, Error: " . $e->getMessage() . ")");
                 $csv_id_param = isset($email_csv_list_id) ? $email_csv_list_id : null;
-                recordDelivery($conn_heavy, $selected['id'], $server_id, $campaign_id, $to, 'failed_attempt', $e->getMessage(), $csv_id_param);
-                $batch_failed_count++;
+                
+                // CRITICAL FIX: Reset status to 'failed' so it can be picked up by fetchNextPending later
+                // recordDelivery handles the attempt_count increment correctly
+                recordDelivery($conn_heavy, $selected['id'], $server_id, $campaign_id, $to, 'failed', $e->getMessage(), $csv_id_param);
+                
+                $batch_failed_count++; // Track for batch update
             }
         }
     }
@@ -958,16 +933,13 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
             }
         
             // LAYER 2: Lock the row and check detailed status (with timeout handling)
-            // 🔒 MULTI-USER OPTIMIZATION: Short lock timeout (2s) for 100+ concurrent users
-            // Fail fast instead of waiting - prevents cascading delays across users
-            $conn_heavy->query("SET SESSION innodb_lock_wait_timeout = 2"); // 2 second lock timeout for fast failover
+            $conn_heavy->query("SET SESSION innodb_lock_wait_timeout = 3"); // 3 second lock timeout (was 5)
             $checkExisting = $conn_heavy->query("SELECT COUNT(*) as cnt FROM mail_blaster WHERE campaign_id = " . intval($campaign_id) . " AND to_mail = '$to_escaped' LIMIT 1 FOR UPDATE");
             
-            // Handle lock timeout (error 1205) - common with 100+ concurrent users
+            // Handle lock timeout (error 1205)
             if (!$checkExisting && $conn_heavy->errno == 1205) {
                 $conn_heavy->query("ROLLBACK");
                 workerLog("✓ DUPLICATE PREVENTED (Layer 2 - Lock Timeout): Email $to_email locked by another worker");
-                workerLog("   This is normal with concurrent campaigns - email will be processed by other worker");
                 throw new Exception("Lock timeout: Email being processed by another worker");
             }
             
@@ -1100,9 +1072,26 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         // Also remove any remaining <span> tags without content preservation
         $body = preg_replace('/<\/?span[^>]*>/i', '', $body);
         
-        // Remove wrapping <p> tags that Quill adds
-        $body = preg_replace('/^<p>(.*)<\/p>$/is', '$1', trim($body));
-        $body = str_replace(['<p>', '</p>'], ['', ''], $body);
+        // Preserve paragraph spacing - convert Quill <p> tags to proper line breaks
+        // so received emails look the same as they were composed in the editor.
+        
+        // Step 1: Handle Quill's empty paragraph <p><br></p> → single <br>
+        $body = preg_replace('/<p(?:\s[^>]*)?>(<br\s*\/?>)<\/p>/i', '<br>', $body);
+        
+        // Step 2: Convert paragraph-to-paragraph boundary → blank line (<br><br>)
+        $body = preg_replace('/<\/p>\s*<p(?:\s[^>]*)?>/i', '<br><br>', $body);
+        
+        // Step 3: Remove the very first opening <p> tag (if present)
+        $body = preg_replace('/^<p(?:\s[^>]*)?>/i', '', ltrim($body));
+        
+        // Step 4: Remove the very last closing </p> tag (if present)
+        $body = preg_replace('/<\/p>$/i', '', rtrim($body));
+        
+        // Step 5: Remove any other stray <p> / </p> tags left over
+        $body = preg_replace('/<\/?p(?:\s[^>]*)?>/i', '', $body);
+        
+        // Step 6: Cap excessive consecutive breaks at two (avoid huge gaps)
+        $body = preg_replace('/(<br\s*\/?>\s*){3,}/i', '<br><br>', $body);
         
         // Now decode HTML entities (converts &lt; → <, &gt; → >, &quot; → ", etc.)
         $body = html_entity_decode($body, ENT_QUOTES | ENT_HTML5, 'UTF-8');
@@ -1153,14 +1142,19 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         // Use PHPMailer's msgHTML to set HTML body and AltBody correctly
         if ($isHtml) {
             $mail->msgHTML($processedBody);
-            // Ensure plain-text alternative exists
-            if (empty($mail->AltBody)) { $mail->AltBody = strip_tags($processedBody); }
+            // Ensure plain-text alternative exists - convert <br> to newlines before stripping
+            // so the plain-text fallback preserves spacing just like the HTML version
+            if (empty($mail->AltBody)) {
+                $plainFallback = preg_replace('/(<br\s*\/?>)+/i', "\n", $processedBody);
+                $mail->AltBody = strip_tags($plainFallback);
+            }
             // Force ContentType again after msgHTML (belt and suspenders)
             $mail->ContentType = 'text/html';
         } else {
-            // Plain text campaign
+            // Plain text campaign - preserve line breaks by converting <br> → newline before stripping tags
             $mail->isHTML(false);
-            $mail->Body = strip_tags($processedBody);
+            $plainBody = preg_replace('/(<br\s*\/?>)+/i', "\n", $processedBody);
+            $mail->Body = strip_tags($plainBody);
         }
         
         workerLog("Final ContentType before send: {$mail->ContentType}");
@@ -1397,7 +1391,6 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         );
         
         // RETRY LOGIC: Handle lock timeout errors (errno 1205) with exponential backoff
-        // 🔒 MULTI-USER OPTIMIZATION: Fast retries for 100+ concurrent users
         $maxRetries = 5;
         $retryAttempt = 0;
         $executeSuccess = false;
@@ -1405,9 +1398,8 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
         
         while ($retryAttempt < $maxRetries && !$executeSuccess) {
             try {
-                // Set a shorter lock timeout for high-concurrency scenarios (SERVER 2)
-                // With 100+ users, we want to fail fast and retry instead of long waits
-                @$conn_heavy->query("SET SESSION innodb_lock_wait_timeout = 5");
+                // Set a shorter lock timeout for this specific operation on SERVER 2
+                @$conn_heavy->query("SET SESSION innodb_lock_wait_timeout = 10");
                 
                 $executeSuccess = $stmt->execute();
                 $affectedRows = $stmt->affected_rows;
@@ -1419,8 +1411,7 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                 // Retry on lock wait timeout (1205) or deadlock (1213)
                 if (($errno === 1205 || $errno === 1213) && $retryAttempt < $maxRetries - 1) {
                     $retryAttempt++;
-                    // Faster backoff for multi-user: 50ms, 100ms, 200ms, 400ms, 800ms
-                    $backoffMs = min(50 * pow(2, $retryAttempt), 1000);
+                    $backoffMs = min(100 * pow(2, $retryAttempt), 3000); // 200ms, 400ms, 800ms, 1600ms, 3000ms max
                     workerLog("Lock timeout for $to_email (errno: $errno), retry $retryAttempt/$maxRetries after {$backoffMs}ms");
                     usleep($backoffMs * 1000); // Convert to microseconds
                     
@@ -1527,61 +1518,34 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                     suspend_until = NULL,
                     updated_at = NOW()");
         } else {
-            // IMPROVED: Track failure and update health status (only for SMTP-related failures)
+            // Track failure and update health status
             $error_type = 'unknown';
-            $is_smtp_failure = false; // Only SMTP account issues should affect health
-            
             if ($error && (stripos($error, 'authenticate') !== false || stripos($error, 'login') !== false)) {
                 $error_type = 'auth_failed';
-                $is_smtp_failure = true;
-            } elseif ($error && (stripos($error, 'connect') !== false || stripos($error, 'refused') !== false)) {
+            } elseif ($error && stripos($error, 'connect') !== false) {
                 $error_type = 'connection_failed';
-                $is_smtp_failure = true;
             } elseif ($error && (stripos($error, 'timeout') !== false || stripos($error, 'timed out') !== false)) {
                 $error_type = 'timeout';
-                $is_smtp_failure = true;
-            } elseif ($error && (stripos($error, 'tls') !== false || stripos($error, 'ssl') !== false || stripos($error, 'certificate') !== false)) {
-                $error_type = 'tls_failed';
-                $is_smtp_failure = true;
-            } else {
-                // Recipient-related errors (550, 551, 552, 553, 554, mailbox full, user unknown, etc.)
-                // These should NOT affect SMTP account health
-                $error_type = 'recipient_error';
-                $is_smtp_failure = false;
             }
             
             $safe_error = $conn_heavy->real_escape_string(substr($error, 0, 500));
-            
-            // Only update health if this is an SMTP-related failure
-            if ($is_smtp_failure) {
-                $conn_heavy->query("INSERT INTO smtp_health (smtp_id, health, consecutive_failures, last_failure_at, last_error_type, last_error_message, updated_at) 
-                    VALUES ($smtp_account_id, 'healthy', 1, NOW(), '$error_type', '$safe_error', NOW())
-                    ON DUPLICATE KEY UPDATE 
-                        consecutive_failures = consecutive_failures + 1,
-                        last_failure_at = NOW(),
-                        last_error_type = '$error_type',
-                        last_error_message = '$safe_error',
-                        health = CASE 
-                            WHEN consecutive_failures + 1 >= 20 AND '$error_type' != 'timeout' THEN 'suspended'
-                            WHEN consecutive_failures + 1 >= 30 AND '$error_type' = 'timeout' THEN 'suspended'
-                            WHEN consecutive_failures + 1 >= 10 THEN 'degraded'
-                            ELSE 'healthy'
-                        END,
-                        suspend_until = CASE
-                            WHEN consecutive_failures + 1 >= 20 AND '$error_type' != 'timeout' THEN DATE_ADD(NOW(), INTERVAL 30 MINUTE)
-                            WHEN consecutive_failures + 1 >= 30 AND '$error_type' = 'timeout' THEN DATE_ADD(NOW(), INTERVAL 15 MINUTE)
-                            ELSE suspend_until
-                        END,
-                        updated_at = NOW()");
-            } else {
-                // Recipient errors don't affect SMTP health, just log them
-                $conn_heavy->query("INSERT INTO smtp_health (smtp_id, last_error_type, last_error_message, updated_at) 
-                    VALUES ($smtp_account_id, '$error_type', '$safe_error', NOW())
-                    ON DUPLICATE KEY UPDATE 
-                        last_error_type = '$error_type',
-                        last_error_message = '$safe_error',
-                        updated_at = NOW()");
-            }
+            $conn_heavy->query("INSERT INTO smtp_health (smtp_id, health, consecutive_failures, last_failure_at, last_error_type, last_error_message, updated_at) 
+                VALUES ($smtp_account_id, 'healthy', 1, NOW(), '$error_type', '$safe_error', NOW())
+                ON DUPLICATE KEY UPDATE 
+                    consecutive_failures = consecutive_failures + 1,
+                    last_failure_at = NOW(),
+                    last_error_type = '$error_type',
+                    last_error_message = '$safe_error',
+                    health = CASE 
+                        WHEN consecutive_failures + 1 >= 15 THEN 'suspended'
+                        WHEN consecutive_failures + 1 >= 8 THEN 'degraded'
+                        ELSE 'healthy'
+                    END,
+                    suspend_until = CASE
+                        WHEN consecutive_failures + 1 >= 15 THEN DATE_ADD(NOW(), INTERVAL 30 MINUTE)
+                        ELSE suspend_until
+                    END,
+                    updated_at = NOW()"); // OPTIMIZED: Increased thresholds (15/8 vs 10/5) and reduced suspension (30min vs 1hr)
         }
     }
 
@@ -1689,17 +1653,29 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
             workerLog("   ❌ Query failed: " . $conn_heavy->error);
         }
         
-        // 🔒 MULTI-USER SAFETY: Strict user isolation - NEVER use other users' SMTP accounts
-        // This ensures 100+ concurrent users can run campaigns without interfering with each other
+        // CRITICAL FIX: If no user-specific accounts found, try loading ANY active accounts
+        // This handles cases where user_id is not properly set in smtp_accounts table
         if (empty($accounts) && $user_id > 0) {
-            workerLog("❌ CRITICAL: No SMTP accounts found for user #$user_id on server #$server_id");
-            workerLog("   MULTI-USER ISOLATION: Will NOT use other users' accounts (strict isolation enforced)");
-            workerLog("   Please ensure user #$user_id has SMTP accounts configured in smtp_accounts table");
-            workerLog("   Required: smtp_accounts.user_id = $user_id AND smtp_accounts.smtp_server_id = $server_id");
-            // Return empty array - do NOT fall back to other users' accounts
+            workerLog("⚠️  No accounts found for user #$user_id, trying WITHOUT user filter (fallback)...");
+            $fallbackRes = $conn_heavy->query("
+                SELECT sa.id, sa.email, sa.password, sa.daily_limit, sa.hourly_limit, sa.sent_today, sa.total_sent, sa.user_id
+                FROM smtp_accounts sa
+                LEFT JOIN smtp_health sh ON sa.id = sh.smtp_id
+                WHERE sa.smtp_server_id = $server_id 
+                AND sa.is_active = 1
+                AND (sh.health IS NULL OR sh.health = 'healthy' OR (sh.health = 'suspended' AND sh.suspend_until < NOW()))
+                ORDER BY sa.id ASC
+            ");
+            
+            if ($fallbackRes) {
+                while ($r = $fallbackRes->fetch_assoc()) {
+                    $accounts[] = $r;
+                    workerLog("   ✓ Fallback loaded account #{$r['id']}: {$r['email']} (user_id: " . ($r['user_id'] ?: 'NULL') . ")");
+                }
+            }
         }
         
-        // If still no healthy accounts available, load degraded accounts as fallback (user-specific only)
+        // If still no healthy accounts available, load degraded accounts as fallback
         if (empty($accounts)) {
             workerLog("No healthy accounts found for server #$server_id" . ($user_id > 0 ? " (user #$user_id)" : "") . ", falling back to degraded accounts");
             $degradedRes = $conn_heavy->query("
@@ -1708,7 +1684,6 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
                 JOIN smtp_health sh ON sa.id = sh.smtp_id
                 WHERE sa.smtp_server_id = $server_id 
                 AND sa.is_active = 1
-                $user_filter
                 AND sh.health = 'degraded'
                 ORDER BY sa.id ASC
             ");
@@ -1993,4 +1968,3 @@ workerLog("Parsed campaign_json length: " . strlen($campaign_json));
             workerLog("⌛ Campaign $campaign_id: Still in progress. Retryable=$retryableCount, Processing=$processingCount, Unclaimed=$unclaimed");
         }
     }
-

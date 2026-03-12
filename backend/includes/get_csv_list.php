@@ -149,14 +149,27 @@ $result = $stmt->get_result();
 
 $lists = [];
 while ($row = $result->fetch_assoc()) {
-    // Fetch retryable (failed) count for this list
-    $failedStmt = $conn->prepare("SELECT COUNT(*) as failed_count FROM emails WHERE csv_list_id = ? AND domain_status = 2");
-    $failedStmt->bind_param("i", $row['id']);
-    $failedStmt->execute();
-    $failedResult = $failedStmt->get_result();
-    $failedRow = $failedResult->fetch_assoc();
-    $row['failed_count'] = intval($failedRow['failed_count'] ?? 0);
-    $failedStmt->close();
+    // Single query: get processed count (domain_processed=1) + failed count per list
+    $statsStmt = $conn->prepare("
+        SELECT 
+            SUM(CASE WHEN domain_processed = 1 THEN 1 ELSE 0 END) AS processed_count,
+            SUM(CASE WHEN domain_status = 2 THEN 1 ELSE 0 END) AS failed_count
+        FROM emails WHERE csv_list_id = ?
+    ");
+    $statsStmt->bind_param("i", $row['id']);
+    $statsStmt->execute();
+    $statsRow = $statsStmt->get_result()->fetch_assoc();
+    $statsStmt->close();
+
+    $processedCount = intval($statsRow['processed_count'] ?? 0);
+    $row['failed_count'] = intval($statsRow['failed_count'] ?? 0);
+    $row['processed_count'] = $processedCount;
+
+    // Compute progress from actual domain_processed count — never from stale valid/invalid counters
+    $totalEmails = intval($row['total_emails']) ?: 0;
+    $row['progress_percent'] = ($totalEmails > 0)
+        ? min(100, round(($processedCount / $totalEmails) * 100))
+        : 0;
 
     $lists[] = $row;
 }

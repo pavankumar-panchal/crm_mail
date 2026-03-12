@@ -37,8 +37,8 @@ class ResourceManager {
         }
         
         // 2. Set LOW I/O Priority (ionice - best effort, low priority)
-        // Only on Linux systems with ionice available
-        if (php_sapi_name() === 'cli' && stripos(PHP_OS, 'linux') !== false) {
+        // Only on Linux systems with ionice available and if exec() is enabled
+        if (php_sapi_name() === 'cli' && stripos(PHP_OS, 'linux') !== false && function_exists('exec')) {
             $pid = getmypid();
             // Class 2 = best-effort, Level 7 = lowest priority (0=highest, 7=lowest)
             @exec("ionice -c 2 -n 7 -p $pid 2>/dev/null");
@@ -380,5 +380,48 @@ class ResourceManager {
         }
         
         error_log($msg);
+    }
+    
+    /**
+     * Safely execute a shell command if exec() is available
+     * 
+     * @param string $command The command to execute
+     * @param array $output Output array (passed by reference)
+     * @param int $return_var Return value (passed by reference)
+     * @return bool True if exec was available and executed, false otherwise
+     */
+    public static function safeExec($command, &$output = [], &$return_var = 0) {
+        if (!function_exists('exec')) {
+            error_log("[ResourceManager] exec() function is disabled - skipping: $command");
+            $return_var = 1;
+            return false;
+        }
+        
+        exec($command, $output, $return_var);
+        return true;
+    }
+    
+    /**
+     * Safely execute a shell command and return output if shell_exec() is available
+     * 
+     * @param string $command The command to execute
+     * @return string|null Command output or null if shell_exec is disabled
+     */
+    public static function safeShellExec($command) {
+        if (!function_exists('shell_exec')) {
+            error_log("[ResourceManager] shell_exec() function is disabled - skipping: $command");
+            return null;
+        }
+        
+        return shell_exec($command);
+    }
+    
+    /**
+     * Check if system execution functions are available
+     * 
+     * @return bool True if exec/shell_exec are available
+     */
+    public static function canExecuteSystemCommands() {
+        return function_exists('exec') || function_exists('shell_exec');
     }
 }

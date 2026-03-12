@@ -22,6 +22,8 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 require_once __DIR__ . '/BackgroundProcess.php';
 require_once __DIR__ . '/session_config.php';
 require_once __DIR__ . '/auth_helper.php';
+// Email queue verification utilities (will insert missing recipients if any)
+require_once __DIR__ . '/campaign_email_verification.php';
 
 // DIRECT DATABASE CONNECTIONS - Don't use config files
 // SERVER 1: For campaign_master and campaign_status
@@ -259,6 +261,33 @@ try {
     }
     
     error_log("[CAMPAIGN $campaign_id] ✓ STORED $inserted emails into Server 2 CRM.mail_blaster (total found: $totalEmails)");
+
+    // Run a verification pass to ensure no emails are missing across servers.
+    // This will insert any missing recipients into Server 2's mail_blaster using
+    // the robust `initializeEmailQueue` routine (idempotent due to INSERT IGNORE).
+    try {
+        $verifyStats = initializeEmailQueue($conn, $campaign_id);
+        if (is_array($verifyStats)) {
+            // If verification inserted more rows than our initial insert, update counts
+            if (isset($verifyStats['queued']) && $verifyStats['queued'] > $inserted) {
+                error_log("[CAMPAIGN $campaign_id] Verification inserted additional {$verifyStats['queued'] - $inserted} emails into mail_blaster");
+                $inserted = $verifyStats['queued'];
+            }
+            if (isset($verifyStats['total_recipients'])) {
+                $totalEmails = $verifyStats['total_recipients'];
+            }
+            if (!empty($verifyStats['errors'])) {
+                foreach ($verifyStats['errors'] as $err) {
+                    error_log("[CAMPAIGN $campaign_id] verifyError: $err");
+                }
+            }
+            if (!empty($verifyStats['queued']) && !empty($verifyStats['total_recipients']) && $verifyStats['queued'] < $verifyStats['total_recipients']) {
+                error_log("[CAMPAIGN $campaign_id] WARNING: After verification queued {$verifyStats['queued']} of {$verifyStats['total_recipients']} recipients");
+            }
+        }
+    } catch (Exception $e) {
+        error_log("[CAMPAIGN $campaign_id] Verification pass failed: " . $e->getMessage());
+    }
 
     // Check existing status row on SERVER 1
     $statusRes = $conn->query("SELECT status, sent_emails, failed_emails FROM email_id.campaign_status WHERE campaign_id = $campaign_id");

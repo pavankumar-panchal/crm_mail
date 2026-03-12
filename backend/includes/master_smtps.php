@@ -84,6 +84,83 @@ ensureUserIdColumns($conn_smtp);
 
 header('Content-Type: application/json');
 
+// Lightweight SMTP check used for validating credentials during add/update
+function smtpNoSendCheckLocal(string $host, $port, string $encryption, string $username, string $password): array {
+    $timeout = 8;
+    $port = (int)$port;
+    if ($port <= 0 || $port > 65535) return ['DEAD', 'Invalid port'];
+
+    $remote = $host;
+    if (strtolower($encryption) === 'ssl') $remote = 'ssl://' . $host;
+
+    $errno = 0; $errstr = '';
+    $sock = @fsockopen($remote, $port, $errno, $errstr, $timeout);
+    if (!$sock) return ['DEAD', "Connection failed: $errstr (errno:$errno)"];
+    stream_set_timeout($sock, $timeout);
+
+    $read = function() use ($sock) {
+        $line = @fgets($sock, 1024);
+        return $line !== false ? trim($line) : '';
+    };
+    $send = function(string $cmd) use ($sock) {
+        @fwrite($sock, $cmd . "\r\n");
+    };
+    $expect = function(array $codes) use ($read) {
+        $r = $read();
+        foreach ($codes as $c) {
+            if (strpos($r, $c) === 0) return $r;
+        }
+        return false;
+    };
+
+    if ($expect(['220']) === false) { fclose($sock); return ['BLOCKED', 'No SMTP banner']; }
+
+    $send('EHLO localhost');
+    $ehlo = '';
+    while (true) {
+        $ln = $read();
+        if ($ln === '') break;
+        $ehlo .= $ln . "\n";
+        if (strpos($ln, '250 ') === 0) break;
+    }
+
+    if (strtolower($encryption) === 'tls' && stripos($ehlo, 'STARTTLS') !== false) {
+        $send('STARTTLS');
+        if ($expect(['220']) === false) { fclose($sock); return ['BLOCKED', 'STARTTLS failed']; }
+        if (!stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) { fclose($sock); return ['BLOCKED', 'TLS handshake failed']; }
+        $send('EHLO localhost');
+        while (true) { $ln = $read(); if ($ln === '' || strpos($ln, '250 ') === 0) break; }
+    }
+
+    $send('AUTH LOGIN');
+    if ($expect(['334']) === false) { fclose($sock); return ['BLOCKED', 'AUTH LOGIN not supported']; }
+
+    $send(base64_encode($username));
+    if ($expect(['334']) === false) { fclose($sock); return ['AUTH FAILED', 'Username rejected']; }
+
+    $send(base64_encode($password));
+    if ($expect(['235']) === false) { fclose($sock); return ['AUTH FAILED', 'Password rejected']; }
+
+    $send('MAIL FROM:<' . $username . '>');
+    if ($expect(['250']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'MAIL FROM rejected']; }
+
+    $send('RCPT TO:<postmaster@' . $host . '>');
+    if ($expect(['250','251']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'RCPT TO rejected']; }
+
+    $send('DATA');
+    if ($expect(['354']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'DATA rejected']; }
+
+    $send('From: ' . $username);
+    $send('To: postmaster@' . $host);
+    $send('Subject: SMTP Health Check');
+    $send('Date: ' . date('r'));
+    $send('');
+    $send('RSET');
+    $send('QUIT');
+    fclose($sock);
+    return ['ACTIVE', 'SMTP auth and send path ok (aborted)'];
+}
+
 $method = $_SERVER['REQUEST_METHOD'];
 
 function getJsonInput() {
@@ -322,6 +399,21 @@ if ($method === 'POST') {
         // Get user ID (already verified above)
         $user_id = $currentUser['id'];
 
+        // Prevent duplicate server inserts: check if server already exists for this user
+        $checkStmt = $conn_smtp->prepare("SELECT id FROM smtp_servers WHERE host = ? AND port = ? AND user_id = ? LIMIT 1");
+        if ($checkStmt) {
+            $checkStmt->bind_param("sii", $host, $port, $user_id);
+            $checkStmt->execute();
+            $checkResult = $checkStmt->get_result();
+            if ($existing = $checkResult->fetch_assoc()) {
+                // Server already exists — return conflict to avoid duplicates
+                http_response_code(409);
+                echo json_encode(['success' => false, 'message' => 'SMTP server already exists', 'server_id' => intval($existing['id'])]);
+                exit;
+            }
+            $checkStmt->close();
+        }
+
         // Use prepared statement for INSERT on Server 2
         $stmt = $conn_smtp->prepare("INSERT INTO smtp_servers (name, host, port, encryption, received_email, is_active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)");
         $stmt->bind_param("ssissii", $name, $host, $port, $encryption, $received_email, $is_active, $user_id);
@@ -333,29 +425,46 @@ if ($method === 'POST') {
         $serverId = $stmt->insert_id;
         $stmt->close();
 
-        // Insert accounts if provided
+        // Insert accounts if provided - validate credentials before storing
+        $failedAccounts = [];
+        $insertedAccounts = [];
         if (!empty($data['accounts']) && is_array($data['accounts'])) {
-            $stmt_acc = $conn_smtp->prepare("INSERT INTO smtp_accounts (smtp_server_id, email, password, daily_limit, hourly_limit, is_active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)");
-            
+            $stmt_acc = $conn_smtp->prepare("INSERT INTO smtp_accounts (smtp_server_id, email, from_name, password, daily_limit, hourly_limit, is_active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
             foreach ($data['accounts'] as $acc) {
-                try {
-                    $email = validateEmail($acc['email'] ?? '');
-                    $password = sanitizeString($acc['password'] ?? '', 500);
-                    if ($email === '' || $password === '') continue;
-
-                    $daily_limit = validateInteger($acc['daily_limit'] ?? 500, 0, 1000000);
-                    $hourly_limit = validateInteger($acc['hourly_limit'] ?? 100, 0, 1000000);
-                    $acc_active = validateBoolean($acc['is_active'] ?? 1);
-
-                    $stmt_acc->bind_param("issiiii", $serverId, $email, $password, $daily_limit, $hourly_limit, $acc_active, $user_id);
-                    $stmt_acc->execute();
-                } catch (Exception $e) {
-                    // Log and continue with next account
-                    logSecurityEvent('Account validation failed', ['error' => $e->getMessage()]);
+                $email = validateEmail($acc['email'] ?? '');
+                $password = sanitizeString($acc['password'] ?? '', 500);
+                $from_name = sanitizeString($acc['from_name'] ?? '', 255);
+                if ($email === '' || $password === '') {
+                    $failedAccounts[] = ['email' => $email, 'reason' => 'Missing email or password'];
                     continue;
+                }
+                $daily_limit = validateInteger($acc['daily_limit'] ?? 500, 0, 1000000);
+                $hourly_limit = validateInteger($acc['hourly_limit'] ?? 100, 0, 1000000);
+                $acc_active = validateBoolean($acc['is_active'] ?? 1);
+
+                // Validate SMTP credentials before inserting
+                $check = smtpNoSendCheckLocal($host, $port, $encryption, $email, $password);
+                if ($check[0] !== 'ACTIVE') {
+                    $failedAccounts[] = ['email' => $email, 'status' => $check[0], 'info' => $check[1]];
+                    continue;
+                }
+
+                $stmt_acc->bind_param("isssiiii", $serverId, $email, $from_name, $password, $daily_limit, $hourly_limit, $acc_active, $user_id);
+                if ($stmt_acc->execute()) {
+                    $insertedAccounts[] = $email;
+                } else {
+                    $failedAccounts[] = ['email' => $email, 'reason' => 'DB insert failed: ' . $stmt_acc->error];
                 }
             }
             $stmt_acc->close();
+        }
+
+        // If no accounts were successfully inserted, rollback server insert and return error
+        if (empty($insertedAccounts) && !empty($data['accounts'])) {
+            $conn_smtp->query("DELETE FROM smtp_servers WHERE id = " . intval($serverId));
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'No valid SMTP accounts provided. Server not created.', 'failed_accounts' => $failedAccounts]);
+            exit;
         }
 
         echo json_encode(['success' => true, 'message' => 'SMTP server and accounts added successfully!']);
@@ -457,6 +566,13 @@ if ($method === 'PUT') {
                         
                         // Only update password if provided
                         if (!empty($password)) {
+                            // If password provided, validate credentials before applying update
+                            $check = smtpNoSendCheckLocal($host, $port, $encryption, $email, $password);
+                            if ($check[0] !== 'ACTIVE') {
+                                $accountErrors[] = "Account {$email}: SMTP validation failed ({$check[0]} - {$check[1]})";
+                                // Skip this account update to avoid storing invalid credentials
+                                continue;
+                            }
                             $updateFields[] = "password = ?";
                             $types .= "s";
                             $params[] = $password;
@@ -495,6 +611,13 @@ if ($method === 'PUT') {
                         
                         // Use current user from requireAuth() above
                         $user_id = $currentUser['id'];
+
+                        // Validate credentials before inserting
+                        $check = smtpNoSendCheckLocal($host, $port, $encryption, $email, $password);
+                        if ($check[0] !== 'ACTIVE') {
+                            $accountErrors[] = "Account {$email}: SMTP validation failed ({$check[0]} - {$check[1]})";
+                            continue;
+                        }
 
                         $stmt = $conn_smtp->prepare("INSERT INTO smtp_accounts (smtp_server_id, email, from_name, password, daily_limit, hourly_limit, is_active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
                         if (!$stmt) {

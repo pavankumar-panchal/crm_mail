@@ -62,15 +62,15 @@ if (!is_dir($lock_dir)) {
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
 ini_set('log_errors', 1);
-// ❌ DISABLED - Log files disabled
-// ini_set('error_log', __DIR__ . '/logs/cron_error.log');
+// ✅ ENABLED - Campaign logs enabled for monitoring
+ini_set('error_log', __DIR__ . '/logs/cron_error.log');
 
 // Catch fatal errors
 register_shutdown_function(function() {
     $error = error_get_last();
     if ($error && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR])) {
         $msg = "[FATAL] {$error['message']} in {$error['file']}:{$error['line']}\n";
-        // @file_put_contents(__DIR__ . '/logs/cron_error.log', date('[Y-m-d H:i:s] ') . $msg, FILE_APPEND); // Disabled
+        @file_put_contents(__DIR__ . '/logs/cron_error.log', date('[Y-m-d H:i:s] ') . $msg, FILE_APPEND);
         echo $msg;
     }
 });
@@ -98,8 +98,7 @@ if (!is_dir($log_dir)) {
 }
 
 function logCron($message) {
-    // ❌ DISABLED - Logging disabled
-    return;
+    // ✅ ENABLED - Campaign monitoring logs enabled
     global $log_file;
     $timestamp = date('Y-m-d H:i:s');
     $log_msg = "[$timestamp] $message\n";
@@ -128,36 +127,43 @@ if ($conn_heavy->connect_error) {
 
 logCron("Both databases connected successfully");
 
-/**
- * Check database connection health and reconnect if necessary
- * Prevents "MySQL server has gone away" errors during long-running operations
- * 
- * @param mysqli $connection Database connection to check
- * @param string $name Connection name for logging ('SERVER 1' or 'SERVER 2')
- * @return bool True if connection is healthy or successfully reconnected
- */
-function ensureConnectionAlive(&$connection, $name = 'Database') {
-    // Ping the connection to check if it's still alive
-    if (!$connection->ping()) {
-        logCron("⚠️  $name connection lost, attempting reconnect...");
-        
-        // Store original connection parameters
-        $host = $connection->host_info;
-        
-        // For SERVER 1 (main database) and SERVER 2 (campaign database), we need to reconnect
-        // Note: We cannot easily re-establish the connection here without knowing credentials
-        // The best approach is to just log the error and return false
-        // The calling code should handle the failure gracefully
-        
-        logCron("❌ $name reconnection not possible in current context");
-        return false;
-    }
-    return true;
-}
-
 function isPidRunning($pid) {
     if ($pid <= 0) return false;
     return file_exists('/proc/' . intval($pid));
+}
+
+/**
+ * Execute shell command with fallback for disabled exec()
+ * Server 2 has exec() disabled but system() is available
+ */
+function executeCommand($cmd, &$output = [], &$return_code = 0) {
+    $output = [];
+    $return_code = 0;
+    
+    if (function_exists('exec')) {
+        exec($cmd, $output, $return_code);
+    } else if (function_exists('system')) {
+        // Use system() with output buffering as fallback
+        ob_start();
+        system($cmd, $return_code);
+        $result = ob_get_clean();
+        
+        // Parse output into array (split by newlines)
+        if ($result !== false && $result !== '') {
+            $output = explode("\n", trim($result));
+        }
+    } else if (function_exists('shell_exec')) {
+        // Last resort: shell_exec (doesn't provide return code)
+        $result = shell_exec($cmd);
+        if ($result !== null && $result !== '') {
+            $output = explode("\n", trim($result));
+        }
+    } else {
+        // No exec functions available
+        $return_code = -1;
+    }
+    
+    return $return_code;
 }
 
 // Get all running campaigns (exclude paused/stopped/completed) with user_id, csv_list_id, and import_batch_id
@@ -230,19 +236,34 @@ if (!$php_bin) {
 logCron("PHP binary: $php_bin");
 
 // CRITICAL: Verify PHP version is 8.0+ (not PHP 5.4)
-$version_check = shell_exec(escapeshellarg($php_bin) . ' -r "echo phpversion();" 2>&1');
-$version_check = trim($version_check);
-logCron("PHP binary version: $version_check");
+// Server 2 has exec() disabled but system() enabled
+$version_output = [];
+$version_ret = 0;
+executeCommand(escapeshellarg($php_bin) . ' -r "echo phpversion();" 2>&1', $version_output, $version_ret);
+$version_check = isset($version_output[0]) ? trim($version_output[0]) : '';
 
-if (version_compare($version_check, '8.0.0', '<')) {
-    logCron("ERROR: PHP binary is version $version_check (requires PHP 8.0+)");
-    logCron("Attempting to use Plesk PHP 8.1 explicitly...");
-    $php_bin = '/opt/plesk/php/8.1/bin/php';
-    if (file_exists($php_bin)) {
-        logCron("Switched to: $php_bin");
+if ($version_check) {
+    logCron("PHP binary version: $version_check");
+    
+    if (version_compare($version_check, '8.0.0', '<')) {
+        logCron("ERROR: PHP binary is version $version_check (requires PHP 8.0+)");
+        logCron("Attempting to use Plesk PHP 8.1 explicitly...");
+        $php_bin = '/opt/plesk/php/8.1/bin/php';
+        if (file_exists($php_bin)) {
+            logCron("Switched to: $php_bin");
+        } else {
+            logCron("CRITICAL: Cannot find PHP 8.1+ binary!");
+            exit(1);
+        }
+    }
+} else {
+    // No execution functions available - use Plesk PHP 8.1 directly on production servers
+    logCron("WARNING: Cannot verify PHP version (exec/system disabled)");
+    if (file_exists('/opt/plesk/php/8.1/bin/php')) {
+        $php_bin = '/opt/plesk/php/8.1/bin/php';
+        logCron("Using Plesk PHP 8.1: $php_bin");
     } else {
-        logCron("CRITICAL: Cannot find PHP 8.1+ binary!");
-        exit(1);
+        logCron("Using current PHP binary (version check skipped): $php_bin");
     }
 }
 
@@ -541,16 +562,15 @@ foreach ($campaigns as $campaign) {
     
     // Launch parallel email blaster in background with LOW PRIORITY
     // Using 'nice' to ensure it doesn't interfere with web server or other apps
-    // Output redirected to /dev/null (logging disabled)
+    // Output redirected to orchestrator log for monitoring
     // Process runs detached with nohup to survive parent termination
-    // ❌ DISABLED - Log files disabled
-    // $orchestrator_log = __DIR__ . "/logs/orchestrator_campaign_{$campaign_id}.log";
+    $orchestrator_log = __DIR__ . "/logs/orchestrator_campaign_{$campaign_id}.log";
     
     logCron("  === LAUNCHING ORCHESTRATOR ===");
     logCron("  PHP Binary: $php_bin");
     logCron("  Script: $parallel_script");
     logCron("  Campaign ID: $campaign_id");
-    // logCron("  Log file: $orchestrator_log"); // ❌ DISABLED - Log files disabled
+    logCron("  Log file: $orchestrator_log");
     
     // Verify PHP binary is executable
     if (!file_exists($php_bin)) {
@@ -574,18 +594,19 @@ foreach ($campaigns as $campaign) {
     }
     logCron("  ✓ Orchestrator script verified: $parallel_script");
     
-    // Construct command
+    // Construct command - redirect output to orchestrator log file for monitoring
     $cmd = sprintf(
-        'nice -n 19 nohup %s %s %d > /dev/null 2>&1 < /dev/null & echo $!',
+        'nice -n 19 nohup %s %s %d > %s 2>&1 < /dev/null & echo $!',
         escapeshellarg($php_bin),
         escapeshellarg($parallel_script),
-        $campaign_id
+        $campaign_id,
+        escapeshellarg($orchestrator_log)
     );
     logCron("  Command: $cmd");
     
     // Execute command
     logCron("  Executing command...");
-    exec($cmd, $output, $ret);
+    executeCommand($cmd, $output, $ret);
     $new_pid = isset($output[0]) ? intval($output[0]) : 0;
     logCron("  Exec return code: $ret");
     logCron("  Captured PID: $new_pid");
@@ -603,20 +624,20 @@ foreach ($campaigns as $campaign) {
             
             // Wait a bit for process to initialize
             usleep(200000); // Wait 200ms
-            // ❌ DISABLED - Log files disabled
-            // if (file_exists($orchestrator_log)) {
-            //     $log_size = filesize($orchestrator_log);
-            //     logCron("  ✓ Log file created: $orchestrator_log ({$log_size} bytes)");
-            //     
-            //     // Show first few lines of log
-            //     if ($log_size > 0) {
-            //         $log_content = file_get_contents($orchestrator_log);
-            //         $first_lines = implode("\n", array_slice(explode("\n", $log_content), 0, 5));
-            //         logCron("  Log preview:\n" . $first_lines);
-            //     }
-            // } else {
-            //     logCron("  ⚠ Warning: Log file not created yet (may take a moment)");
-            // }
+            // ✅ ENABLED - Check orchestrator log
+            if (file_exists($orchestrator_log)) {
+                $log_size = filesize($orchestrator_log);
+                logCron("  ✓ Log file created: $orchestrator_log ({$log_size} bytes)");
+                
+                // Show first few lines of log
+                if ($log_size > 0) {
+                    $log_content = file_get_contents($orchestrator_log);
+                    $first_lines = implode("\n", array_slice(explode("\n", $log_content), 0, 5));
+                    logCron("  Log preview:\n" . $first_lines);
+                }
+            } else {
+                logCron("  ⚠ Warning: Log file not created yet (may take a moment)");
+            }
             
             // Ensure SERVER 1 connection alive before updating campaign_status
             ensureConnectionAlive($conn, 'SERVER 1');
@@ -644,15 +665,15 @@ foreach ($campaigns as $campaign) {
             }
         } else {
             logCron("  ✗ ERROR: Process PID $new_pid is NOT running (crashed immediately?)");
-            // logCron("  Check orchestrator log for errors: $orchestrator_log"); // ❌ DISABLED - Log files disabled
+            logCron("  Check orchestrator log for errors: $orchestrator_log");
             
-            // Try to read error from log - ❌ DISABLED
-            // if (file_exists($orchestrator_log)) {
-            //     $error_log = file_get_contents($orchestrator_log);
-            //     if (!empty($error_log)) {
-            //         logCron("  Error log content:\n" . substr($error_log, 0, 500));
-            //     }
-            // }
+            // Try to read error from log
+            if (file_exists($orchestrator_log)) {
+                $error_log = file_get_contents($orchestrator_log);
+                if (!empty($error_log)) {
+                    logCron("  Error log content:\n" . substr($error_log, 0, 500));
+                }
+            }
         }
     } else {
         logCron("  ✗ FAILED: Could not capture PID from command execution");
@@ -663,7 +684,7 @@ foreach ($campaigns as $campaign) {
         
         // Try direct execution test
         $test_cmd = sprintf('%s -v 2>&1', escapeshellarg($php_bin));
-        exec($test_cmd, $test_output, $test_ret);
+        executeCommand($test_cmd, $test_output, $test_ret);
         logCron("  PHP version test: " . ($test_ret === 0 ? "PASSED" : "FAILED (code: $test_ret)"));
         if (!empty($test_output)) {
             logCron("  PHP version: " . $test_output[0]);

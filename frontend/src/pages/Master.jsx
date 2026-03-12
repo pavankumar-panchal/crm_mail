@@ -10,6 +10,53 @@ import { sanitizeHtml } from "../utils/sanitizer";
 // Use centralized config for API endpoints
 const API_PUBLIC_URL = API_CONFIG.API_MASTER_CAMPAIGNS;
 
+// Glassmorphism Status Message Popup
+const StatusMessage = ({ message, onClose }) =>
+  message && (
+    <div
+      className={`
+        fixed top-6 left-1/2 transform -translate-x-1/2
+        px-6 py-3 rounded-xl shadow text-base font-semibold
+        flex items-center gap-3
+        transition-all duration-300
+        backdrop-blur-md z-[99999]
+        ${message.type === "error"
+          ? "bg-red-200/60 border border-red-400 text-red-800"
+          : message.type === "warning"
+            ? "bg-yellow-200/60 border border-yellow-400 text-yellow-800"
+            : message.type === "info"
+              ? "bg-blue-200/60 border border-blue-400 text-blue-800"
+              : "bg-green-200/60 border border-green-400 text-green-800"
+        }
+      `}
+      style={{
+        minWidth: 250,
+        maxWidth: 400,
+        boxShadow: "0 8px 32px 0 rgba(0, 0, 0, 0.23)",
+      }}
+      role="alert"
+    >
+      <i
+        className={`fas text-lg ${message.type === "error"
+          ? "fa-exclamation-circle text-red-500"
+          : message.type === "warning"
+            ? "fa-exclamation-triangle text-yellow-500"
+            : message.type === "info"
+              ? "fa-info-circle text-blue-500"
+              : "fa-check-circle text-green-500"
+          }`}
+      ></i>
+      <span className="flex-1">{message.text}</span>
+      <button
+        onClick={onClose}
+        className="ml-2 hover:opacity-70 focus:outline-none transition-opacity"
+        aria-label="Close"
+      >
+        <i className="fas fa-times"></i>
+      </button>
+    </div>
+  );
+
 const Master = () => {
   const [campaigns, setCampaigns] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -27,6 +74,7 @@ const Master = () => {
   const [currentEmailIndex, setCurrentEmailIndex] = useState(0);
   const [pageNumberInput, setPageNumberInput] = useState('');
   const [lastUpdateTimestamp, setLastUpdateTimestamp] = useState(0);
+  const [isExporting, setIsExporting] = useState({});
 
   // Pagination state
   const [pagination, setPagination] = useState({
@@ -236,6 +284,17 @@ const Master = () => {
 
   // Start campaign (memoized)
   const startCampaign = useCallback(async (campaignId) => {
+    // Validate CSV selection before attempting to start the campaign
+    const campaign = campaigns.find(c => c.campaign_id === campaignId);
+    if (campaign) {
+      const isTemplateImport = campaign.import_batch_id || campaign.email_source === 'imported_recipients';
+      const selectedCsv = campaignCsvListSelections[campaignId] || campaign.csv_list_id;
+      if (!isTemplateImport && !selectedCsv) {
+        setMessage({ type: 'error', text: 'Please select a CSV file before sending.' });
+        return;
+      }
+    }
+
     try {
       const res = await axios.post(API_PUBLIC_URL, {
         action: "start_campaign",
@@ -272,9 +331,28 @@ const Master = () => {
     }
   }, [fetchData]);
 
+  // Delete campaign (memoized)
+  const deleteCampaign = useCallback(async (campaignId, campaignName) => {
+    if (!window.confirm(`Delete campaign "${campaignName}"?\n\nThis will permanently remove it from the campaigns list.`)) return;
+    try {
+      const deleteUrl = `${API_CONFIG.API_CAMPAIGNS}&id=${campaignId}`;
+      const res = await fetch(deleteUrl, { method: 'DELETE', credentials: 'include' });
+      const data = await res.json();
+      if (data.success) {
+        setMessage({ type: "success", text: "Campaign deleted successfully!" });
+        await fetchData();
+      } else {
+        throw new Error(data.message || 'Failed to delete campaign');
+      }
+    } catch (error) {
+      setMessage({ type: "error", text: error.message || "Failed to delete campaign" });
+    }
+  }, [fetchData]);
+
   // Export campaign data (memoized)
   const exportCampaign = useCallback(async (campaignId, campaignName) => {
     try {
+      setIsExporting(prev => ({ ...prev, [campaignId]: true }));
       logger.debug('🔄 Exporting campaign:', { campaignId, campaignName });
       
       setMessage({ 
@@ -356,6 +434,8 @@ const Master = () => {
         type: "error",
         text: errorMessage,
       });
+    } finally {
+      setIsExporting(prev => ({ ...prev, [campaignId]: false }));
     }
   }, []);
 
@@ -604,74 +684,91 @@ const Master = () => {
                         <StatusBadge status={campaign.campaign_status} />
                       </div>
                     </div>
-                    <div className="flex flex-row flex-wrap gap-2 items-center mt-3 sm:mt-0 w-full sm:w-auto">
+                    <div className="flex flex-row flex-wrap gap-2 items-center mt-3 sm:mt-0 w-full sm:w-auto justify-end">
                       {/* Toggle Details Button */}
                       <button
                         onClick={() => toggleCampaignDetails(campaign.campaign_id)}
-                        className="flex-1 sm:flex-none text-gray-500 hover:text-gray-700 px-3 py-2 rounded-lg border border-gray-300 hover:border-gray-400 transition-all hover:shadow-sm"
+                        className="text-gray-500 hover:text-gray-700 p-2 rounded-lg border border-transparent hover:bg-gray-100 transition-all"
+                        title={expandedCampaigns[campaign.campaign_id] ? "Hide Details" : "Show Details"}
                       >
-                        <i
-                          className={`fas ${expandedCampaigns[campaign.campaign_id]
-                            ? "fa-chevron-up"
-                            : "fa-chevron-down"
-                            } text-sm sm:text-base`}
-                        ></i>
-                        <span className="ml-2 sm:hidden text-xs">{expandedCampaigns[campaign.campaign_id] ? "Less" : "More"}</span>
+                        <i className={`fas ${expandedCampaigns[campaign.campaign_id] ? "fa-chevron-up" : "fa-chevron-down"}`}></i>
                       </button>
                       
-                      {/* Export Button - Repositioned for better visibility */}
+                      {/* Export Button */}
                       <button
                         onClick={() => exportCampaign(campaign.campaign_id, campaign.description)}
-                        className="flex-1 sm:flex-none px-3 sm:px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white rounded-lg text-xs sm:text-sm font-medium transition-all shadow-md hover:shadow-lg whitespace-nowrap"
-                        title="Export campaign data with SMTP details"
+                        disabled={isExporting[campaign.campaign_id]}
+                        className={`text-blue-600 hover:text-blue-800 p-2 rounded-lg hover:bg-blue-50 transition-all ${isExporting[campaign.campaign_id] ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        title={isExporting[campaign.campaign_id] ? "Exporting..." : "Export campaign data with SMTP details"}
                       >
-                        <i className="fas fa-file-download mr-1 sm:mr-2"></i>
-                        <span>Export</span>
+                        {isExporting[campaign.campaign_id] ? (
+                          <i className="fas fa-spinner fa-spin text-lg"></i>
+                        ) : (
+                          <i className="fas fa-file-download text-lg"></i>
+                        )}
+                      </button>
+
+                      {/* Delete Button - disabled while running */}
+                      <button
+                        onClick={() => deleteCampaign(campaign.campaign_id, campaign.description)}
+                        disabled={campaign.campaign_status === 'running'}
+                        className="text-red-600 hover:text-red-800 disabled:text-gray-400 p-2 rounded-lg hover:bg-red-50 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-all"
+                        title={campaign.campaign_status === 'running' ? 'Cannot delete a running campaign' : 'Delete campaign'}
+                      >
+                        <i className="fas fa-trash text-lg"></i>
                       </button>
                       
                       {campaign.campaign_status === "running" ? (
                         <button
                           onClick={() => pauseCampaign(campaign.campaign_id)}
-                          className="flex-1 sm:flex-none px-3 sm:px-4 py-2 bg-yellow-600 hover:bg-yellow-700 text-white rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shadow-md hover:shadow-lg transition-all"
+                          className="text-yellow-600 hover:text-yellow-800 p-2 rounded-lg hover:bg-yellow-50 transition-all border border-yellow-200"
+                          title="Pause Campaign"
                         >
-                          <i className="fas fa-pause mr-1 sm:mr-2"></i> Pause
+                          <i className="fas fa-pause text-lg"></i>
                         </button>
                       ) : campaign.campaign_status === "completed" ? (
-                        <span className="flex-1 sm:flex-none px-3 sm:px-4 py-2 bg-gray-200 text-gray-600 rounded-lg text-xs sm:text-sm font-medium text-center whitespace-nowrap">
-                          <i className="fas fa-check-circle mr-1 sm:mr-2"></i> Completed
+                        <span 
+                          className="text-gray-500 p-2 rounded-lg bg-gray-100 border border-gray-200"
+                          title="Campaign Completed"
+                        >
+                          <i className="fas fa-check-circle text-lg"></i>
                         </span>
                       ) : (
                         <>
                           {isTemplateImport ? (
-                            <div className="px-3 py-2 border border-gray-300 rounded-lg text-xs bg-gray-50 min-w-[180px] text-left opacity-60 cursor-not-allowed">
-                              <div className="flex items-center text-gray-500">
-                                <i className="fas fa-lock mr-2"></i>
-                                <span>Using Imported Emails</span>
-                              </div>
+                            <div className="p-2 border border-gray-300 rounded-lg text-xs bg-gray-50 opacity-60 cursor-not-allowed" title="Using Imported Emails">
+                                <i className="fas fa-lock text-gray-500 text-lg"></i>
                             </div>
                           ) : (
                             <button
                               onClick={() => openCsvModal(campaign.campaign_id)}
-                              className="px-3 py-2 border border-gray-300 rounded-lg text-xs bg-white hover:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-colors min-w-[180px] text-left"
+                              className="px-3 py-2 border border-gray-300 rounded-lg text-xs bg-white hover:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-colors min-w-[180px] text-left shrink-0"
                             >
                               {(() => {
                                 const selected = getSelectedCsvList(campaign.campaign_id);
                                 return selected ? (
                                   <div className="flex flex-col">
-                                    <span className="font-medium text-gray-900">{selected.list_name}</span>
-                                    <span className="text-xs text-gray-500">{campaign.csv_list_valid_count || selected.valid_count || 0} valid emails</span>
+                                    <div className="flex items-center text-blue-700">
+                                      <i className="fas fa-list mr-2"></i>
+                                      <span className="font-medium truncate max-w-[130px]">{selected.list_name}</span>
+                                    </div>
+                                    <span className="text-[10px] text-gray-500 mt-0.5 ml-6">{campaign.csv_list_valid_count || selected.valid_count || 0} valid emails</span>
                                   </div>
                                 ) : (
-                                  <span className="text-gray-600"><i className="fas fa-list mr-1"></i>Select CSV List</span>
+                                  <div className="flex items-center text-gray-600">
+                                    <i className="fas fa-list mr-2"></i>
+                                    <span>Select CSV List</span>
+                                  </div>
                                 );
                               })()}
                             </button>
                           )}
                           <button
                             onClick={() => startCampaign(campaign.campaign_id)}
-                            className="flex-1 sm:flex-none px-3 sm:px-4 py-2 bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 text-white rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shadow-md hover:shadow-lg transition-all"
+                            className="text-green-600 hover:text-green-800 p-2 rounded-lg hover:bg-green-50 transition-all border border-green-200"
+                            title="Start Campaign"
                           >
-                            <i className="fas fa-paper-plane mr-1 sm:mr-2"></i> Send
+                            <i className="fas fa-paper-plane text-lg"></i>
                           </button>
                         </>
                       )}
@@ -910,30 +1007,7 @@ const Master = () => {
 
             {/* CSV Lists - Scrollable */}
             <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-3 sm:py-4">
-              {/* All Recipients Option */}
-              <button
-                onClick={() => confirmCsvSelection('')}
-                className={`w-full text-left px-3 sm:px-4 py-3 sm:py-4 rounded-lg border-2 mb-2 transition-all hover:border-blue-500 hover:bg-blue-50 touch-manipulation ${
-                  !campaignCsvListSelections[selectedCampaignForModal]
-                    ? 'border-blue-500 bg-blue-50'
-                    : 'border-gray-200 bg-white'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-semibold text-gray-900 flex items-center">
-                      <i className="fas fa-globe mr-2 text-blue-600"></i>
-                      All Recipients
-                    </div>
-                    <div className="text-sm text-gray-600 mt-1">
-                      Send to all valid emails in the system
-                    </div>
-                  </div>
-                  {!campaignCsvListSelections[selectedCampaignForModal] && (
-                    <i className="fas fa-check-circle text-blue-600 text-xl"></i>
-                  )}
-                </div>
-              </button>
+              {/* Removed 'All Recipients' option to require selecting a CSV list */}
 
               {/* Filtered CSV Lists */}
               {csvLists
@@ -1346,51 +1420,6 @@ const StatusBadge = React.memo(({ status }) => {
   );
 });
 
-// Memoized status message popup
-const StatusMessage = React.memo(({ message, onClose }) => {
-  if (!message) return null;
-
-  return (
-    <div className={`fixed top-6 left-1/2 transform -translate-x-1/2
-      px-6 py-3 rounded-xl shadow-lg text-base font-bold
-      flex items-center gap-3
-      ${message.type === "error"
-        ? "bg-red-50 border-2 border-red-500 text-red-700"
-        : "bg-green-50 border-2 border-green-500 text-green-700"
-      }`}
-      style={{
-        minWidth: 250,
-        maxWidth: 600,
-        zIndex: 99999,
-        boxShadow: message.type === "error" 
-          ? "0 8px 32px 0 rgba(220, 38, 38, 0.4)"
-          : "0 8px 32px 0 rgba(34, 197, 94, 0.4)",
-        background: message.type === "error"
-          ? "rgba(254, 226, 226, 0.95)"
-          : "rgba(220, 252, 231, 0.95)",
-        borderRadius: "16px",
-        backdropFilter: "blur(8px)",
-        WebkitBackdropFilter: "blur(8px)",
-      }}
-      role="alert"
-    >
-      <i className={`fas text-xl ${message.type === "error"
-        ? "fa-exclamation-circle text-red-600"
-        : "fa-check-circle text-green-600"
-        }`}></i>
-      <span className="flex-1">{message.text}</span>
-      <button
-        onClick={onClose}
-        className="ml-2 text-gray-500 hover:text-gray-700 focus:outline-none"
-        aria-label="Close"
-      >
-        <i className="fas fa-times"></i>
-      </button>
-    </div>
-  );
-});
-
 StatusBadge.displayName = 'StatusBadge';
-StatusMessage.displayName = 'StatusMessage';
 
 export default Master;

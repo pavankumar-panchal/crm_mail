@@ -66,6 +66,8 @@ const MailTemplates = () => {
     page: 1,
     rowsPerPage: 10,
   });
+  const [importBatches, setImportBatches] = useState([]);
+  const [previewBatchId, setPreviewBatchId] = useState('');
 
   const BASE_URL = getBaseUrl();
   const API_URL = `${BASE_URL}/backend/includes/mail_templates.php`;
@@ -81,6 +83,19 @@ const MailTemplates = () => {
 
   useEffect(() => {
     loadTemplates();
+    // Load import batches so the preview can use real data
+    authFetch(`${API_CONFIG.API_IMPORT_DATA}?action=list`)
+      .then(r => r.json())
+      .then(data => {
+        if (data.success && data.batches) {
+          setImportBatches(data.batches);
+          // Default to the most recent batch if available
+          if (data.batches.length > 0) {
+            setPreviewBatchId(data.batches[0].import_batch_id);
+          }
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Auto-hide message after 5 seconds
@@ -210,16 +225,12 @@ const MailTemplates = () => {
 
   const handlePreview = async () => {
     try {
-      // First, try to get the latest import batch ID
-      let import_batch_id = null;
-      try {
-        const batchResponse = await authFetch(`${API_CONFIG.API_IMPORT_DATA}?action=list`);
-        const batchData = await batchResponse.json();
-        if (batchData.success && batchData.batches && batchData.batches.length > 0) {
-          import_batch_id = batchData.batches[0].import_batch_id;
-        }
-      } catch (err) {
-        console.log('No import batches found, using sample data');
+      // Use the user-selected batch, or fall back to first available
+      let import_batch_id = previewBatchId || null;
+
+      // If no batch selected yet but batches exist, use the first
+      if (!import_batch_id && importBatches.length > 0) {
+        import_batch_id = importBatches[0].import_batch_id;
       }
 
       const response = await authFetch(`${API_URL}?action=merge_preview`, {
@@ -598,11 +609,11 @@ const MailTemplates = () => {
                           </div>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap">
-                          <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${template.is_active
+                          <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${Number(template.is_active) === 1
                             ? 'bg-green-100 text-green-800'
-                            : 'bg-gray-100 text-gray-600'
+                            : 'bg-red-100 text-red-800'
                             }`}>
-                            {template.is_active ? 'Active' : 'Inactive'}
+                            {Number(template.is_active) === 1 ? 'Active' : 'Inactive'}
                           </span>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap text-right text-sm font-medium">

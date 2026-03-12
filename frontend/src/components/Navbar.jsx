@@ -68,17 +68,17 @@ export default function Navbar({ user, onLogout }) {
           {/* Logo */}
           <div className="flex items-center">
             <div className="flex-shrink-0 flex items-center gap-2">
-              <div className="p-1.5 bg-gradient-to-br from-blue-500 to-blue-600 rounded-lg shadow-md">
+              <div className="p-1.5 bg-gradient-to-br from-blue-500 to-blue-600 rounded-lg shadow-md shrink-0">
                 <svg className="w-6 h-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
                 </svg>
               </div>
-              <span className="text-gray-800 font-bold text-lg">Relyon CRM</span>
+              <span className="text-gray-800 font-bold text-lg whitespace-nowrap hidden sm:inline">Relyon CRM</span>
             </div>
           </div>
 
           {/* Desktop Nav */}
-          <div className="hidden md:flex items-center gap-1">
+          <div className="hidden xl:flex items-center gap-1">
             {/* Navigation Links */}
             {navLinks.map((link) => (
               <NavLink
@@ -164,7 +164,7 @@ export default function Navbar({ user, onLogout }) {
           </div>
 
           {/* Mobile Menu Button */}
-          <div className="-mr-2 flex items-center md:hidden">
+          <div className="-mr-2 flex items-center xl:hidden">
             <button
               onClick={() => setMobileMenuOpen((v) => !v)}
               aria-expanded={mobileMenuOpen}
@@ -180,7 +180,7 @@ export default function Navbar({ user, onLogout }) {
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden glass-effect border-t border-white/20 shadow-lg">
+        <div className="xl:hidden glass-effect border-t border-white/20 shadow-lg">
           <div className="pt-2 pb-3 space-y-1 px-4">
             {navLinks.map((link) => (
               <NavLink

@@ -29,7 +29,7 @@ const StatusMessage = ({ status, onClose }) =>
   status && (
     <div
       className={`
-        fixed top-6 left-1/2 transform -translate-x-1/2 z-[9999]
+        fixed top-6 left-1/2 transform -translate-x-1/2 z-[99999]
         px-6 py-3 rounded-xl shadow text-base font-semibold
         flex items-center gap-3
         transition-all duration-300
@@ -76,6 +76,7 @@ const Smtp = () => {
   const [servers, setServers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [form, setForm] = useState(emptyServer);
   const [editId, setEditId] = useState(null);
@@ -164,12 +165,15 @@ const Smtp = () => {
   // Add new SMTP server
   const handleAdd = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setIsSubmitting(true);
     // Filter out blank accounts
     const filteredAccounts = form.accounts.filter(
       (acc) => acc.email && acc.password
     );
     if (filteredAccounts.length === 0) {
       setStatus({ type: "error", message: "At least one valid account is required." });
+      setIsSubmitting(false);
       return;
     }
     try {
@@ -180,21 +184,32 @@ const Smtp = () => {
       });
       const data = await res.json();
       if (data.success) {
-        setStatus({
-          type: "success",
-          message: "SMTP server added successfully!",
-        });
+        // Partial success may include failed_accounts
+        if (data.failed_accounts && data.failed_accounts.length > 0) {
+          const failed = data.failed_accounts.map(f => f.email + ': ' + (f.info || f.reason || f.status)).join('; ');
+          setStatus({ type: "error", message: `Server created but some accounts failed: ${failed}` });
+        } else {
+          setStatus({ type: "success", message: "SMTP server added successfully!" });
+        }
         setModalOpen(false);
         setForm(emptyServer);
         fetchServers();
+        setIsSubmitting(false);
       } else {
-        setStatus({
-          type: "error",
-          message: data.message || "Failed to add server.",
-        });
+        // Detailed failure info
+        if (data.failed_accounts && data.failed_accounts.length > 0) {
+          const failed = data.failed_accounts.map(f => f.email + ': ' + (f.info || f.reason || f.status)).join('; ');
+          setStatus({ type: "error", message: data.message + ' — ' + failed });
+        } else if (data.status && data.info) {
+          setStatus({ type: "error", message: `${data.message || 'Validation failed'}: ${data.status} — ${data.info}` });
+        } else {
+          setStatus({ type: "error", message: data.message || "Failed to add server." });
+        }
+        setIsSubmitting(false);
       }
     } catch {
       setStatus({ type: "error", message: "Failed to add server." });
+      setIsSubmitting(false);
     }
   };
 
@@ -323,23 +338,19 @@ const Smtp = () => {
       });
       const data = await res.json();
       if (data.success) {
-        setStatus({
-          type: "success",
-          message: "Email account added successfully!",
-        });
-        setAccountForm({
-          email: "",
-          password: "",
-          daily_limit: 500,
-          hourly_limit: 50,
-          is_active: true,
-        });
+        setStatus({ type: "success", message: "Email account added successfully!" });
+        setAccountForm({ email: "", password: "", daily_limit: 500, hourly_limit: 50, is_active: true });
         fetchServers();
       } else {
-        setStatus({
-          type: "error",
-          message: data.message || "Failed to add email account.",
-        });
+        // Show detailed failure reason from backend if available
+        if (data.status && data.info) {
+          setStatus({ type: "error", message: `${data.message || 'Validation failed'}: ${data.status} — ${data.info}` });
+        } else if (data.failed_accounts && data.failed_accounts.length) {
+          const failed = data.failed_accounts.map(f => f.email + ': ' + (f.info || f.reason || f.status)).join('; ');
+          setStatus({ type: "error", message: data.message + ' — ' + failed });
+        } else {
+          setStatus({ type: "error", message: data.message || "Failed to add email account." });
+        }
       }
     } catch {
       setStatus({ type: "error", message: "Failed to add email account." });
@@ -409,26 +420,20 @@ const Smtp = () => {
       const data = await res.json();
       console.log('Update response data:', data);
       if (data.success) {
-        setStatus({
-          type: "success",
-          message: "Email account updated successfully!",
-        });
+        setStatus({ type: "success", message: "Email account updated successfully!" });
         setEditAccountModalOpen(false);
         setEditingAccount(null);
-        setEditAccountForm({
-          email: "",
-          from_name: "",
-          password: "",
-          daily_limit: 500,
-          hourly_limit: 50,
-          is_active: true,
-        });
+        setEditAccountForm({ email: "", from_name: "", password: "", daily_limit: 500, hourly_limit: 50, is_active: true });
         fetchServers();
       } else {
-        setStatus({
-          type: "error",
-          message: data.message || "Failed to update email account.",
-        });
+        if (data.status && data.info) {
+          setStatus({ type: "error", message: `${data.message || 'Validation failed'}: ${data.status} — ${data.info}` });
+        } else if (data.failed_accounts && data.failed_accounts.length) {
+          const failed = data.failed_accounts.map(f => f.email + ': ' + (f.info || f.reason || f.status)).join('; ');
+          setStatus({ type: "error", message: data.message + ' — ' + failed });
+        } else {
+          setStatus({ type: "error", message: data.message || "Failed to update email account." });
+        }
       }
     } catch (error) {
       console.error('Update account error:', error);
@@ -486,6 +491,29 @@ const Smtp = () => {
 
   // Remove account field from form
   const removeAccount = (idx) => {
+    const acc = form.accounts[idx];
+    // If editing an existing server and this account has an id, delete it server-side
+    if (editModalOpen && acc && acc.id) {
+      if (!window.confirm('Delete this account from server? This cannot be undone.')) return;
+      (async () => {
+        try {
+          const url = `${API_CONFIG.API_SMTP_ACCOUNTS}?smtp_server_id=${editId}&account_id=${acc.id}`;
+          const res = await authFetch(url, { method: 'DELETE' });
+          const data = await res.json();
+          if (data.success) {
+            setStatus({ type: 'success', message: 'Account deleted.' });
+            // Refresh server data
+            fetchServers();
+          } else {
+            setStatus({ type: 'error', message: data.message || 'Failed to delete account.' });
+          }
+        } catch (err) {
+          console.error('Delete account error:', err);
+          setStatus({ type: 'error', message: 'Failed to delete account.' });
+        }
+      })();
+    }
+    // Remove from local form regardless (for new unsaved accounts)
     setForm((f) => ({
       ...f,
       accounts: f.accounts.filter((_, i) => i !== idx),
@@ -1187,9 +1215,20 @@ const Smtp = () => {
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
+                  disabled={isSubmitting}
+                  className={`inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white ${isSubmitting ? 'bg-gray-400 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700'} focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500`}
                 >
-                  <i className="fas fa-save mr-2"></i> Save Server
+                  {isSubmitting ? (
+                    <>
+                      <svg className="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                      </svg>
+                      Saving...
+                    </>
+                  ) : (
+                    <><i className="fas fa-save mr-2"></i> Save Server</>
+                  )}
                 </button>
               </div>
             </form>

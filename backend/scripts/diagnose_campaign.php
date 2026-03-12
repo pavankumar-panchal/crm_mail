@@ -105,8 +105,20 @@ $php_candidates = [
 foreach ($php_candidates as $php) {
     if (file_exists($php) && is_executable($php)) {
         echo "   ✓ Found: $php\n";
-        $version = shell_exec("$php -v | head -1");
-        echo "     Version: " . trim($version) . "\n";
+        // Check version - try system() first (Server 2), then exec()
+        if (function_exists('system')) {
+            ob_start();
+            @system("$php -v 2>&1 | head -1");
+            $version = trim(ob_get_clean());
+            echo "     Version: " . ($version ?: 'Unknown') . "\n";
+        } else if (function_exists('exec')) {
+            $version_output = [];
+            @exec("$php -v 2>&1 | head -1", $version_output);
+            $version = isset($version_output[0]) ? $version_output[0] : 'Unknown';
+            echo "     Version: " . trim($version) . "\n";
+        } else {
+            echo "     Version: (exec/system disabled - cannot check)\n";
+        }
         break;
     }
 }
