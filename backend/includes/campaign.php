@@ -62,6 +62,18 @@ try {
                 @$conn->query("ALTER TABLE campaign_master ADD COLUMN import_batch_id VARCHAR(100) NULL DEFAULT NULL");
             }
         }
+        
+        // Check and add created_at / updated_at timestamps
+        $colCheckSql = "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '" . $conn->real_escape_string($dbName) . "' AND TABLE_NAME = 'campaign_master' AND COLUMN_NAME = 'created_at'";
+        $colCheck = $conn->query($colCheckSql);
+        if ($colCheck) {
+            $hasCreated = (int)$colCheck->fetch_assoc()['cnt'] > 0;
+            if (!$hasCreated) {
+                // Add created_at and updated_at with sensible defaults
+                @ $conn->query("ALTER TABLE campaign_master ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP");
+                @ $conn->query("ALTER TABLE campaign_master ADD COLUMN updated_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP");
+            }
+        }
     }
 } catch (Exception $e) {
     // Log but don't fail - keeps API compatible on restricted environments

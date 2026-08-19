@@ -8,7 +8,7 @@ $password = 'password123'; // Change this in production
 
 $passwordHash = password_hash($password, PASSWORD_DEFAULT);
 
-$stmt = $conn->prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), password_hash = VALUES(password_hash)');
+$stmt = $conn->prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?) ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name, password_hash = EXCLUDED.password_hash');
 $stmt->bind_param('sss', $name, $email, $passwordHash);
 
 if ($stmt->execute()) {

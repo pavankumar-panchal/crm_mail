@@ -2,13 +2,57 @@
 
 require_once __DIR__ . '/session_config.php';
 require_once __DIR__ . '/security_helpers.php';
-
-// CRITICAL: ONLY load Server 2 (CRM) database - smtp_servers, smtp_accounts, smtp_usage are ONLY on Server 2
+require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/db_campaign.php';
 require_once __DIR__ . '/user_filtering.php';
 require_once __DIR__ . '/auth_helper.php';
+require_once __DIR__ . '/../vendor/autoload.php';
 
-// Use Server 2 (Campaign DB) connection for ALL SMTP account operations
+use PHPMailer\PHPMailer\PHPMailer;
+
+function testSmtpConnection($host, $port, $encryption, $username, $password) {
+    if (empty($host) || empty($port)) {
+        return ['success' => false, 'message' => 'Invalid server configuration.'];
+    }
+    
+    $mail = new PHPMailer(true);
+    try {
+        $mail->isSMTP();
+        $mail->Host       = $host;
+        $mail->Port       = $port;
+        $mail->SMTPAuth   = true;
+        $mail->Username   = $username;
+        $mail->Password   = $password;
+        $mail->Timeout    = 10;
+        $mail->SMTPDebug  = 0;
+        
+        if ($encryption === 'ssl') {
+            $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
+        } elseif ($encryption === 'tls') {
+            $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
+        }
+        
+        $mail->SMTPOptions = array(
+            'ssl' => array(
+                'verify_peer' => false,
+                'verify_peer_name' => false,
+                'allow_self_signed' => true
+            )
+        );
+        $mail->SMTPAutoTLS = true;
+
+        if ($mail->smtpConnect()) {
+            $mail->smtpClose();
+            return ['success' => true, 'message' => 'Connection successful'];
+        } else {
+            return ['success' => false, 'message' => 'Failed to connect to SMTP server'];
+        }
+    } catch (\Exception $e) {
+        return ['success' => false, 'message' => 'SMTP testing error: ' . $e->getMessage()];
+    }
+}
+
+// Use Server 2 (Campaign DB) for SMTP operations
 $conn = $conn_heavy;
 
 // Set security headers
@@ -21,91 +65,6 @@ handleCors();
 $currentUser = requireAuth();
 
 header('Content-Type: application/json');
-
-// Lightweight SMTP connect/auth check (RSET abort) to validate credentials without sending mail
-function smtpNoSendCheck(string $host, $port, string $encryption, string $username, string $password): array {
-    $timeout = 8;
-    $port = (int)$port;
-    if ($port <= 0 || $port > 65535) return ['DEAD', 'Invalid port'];
-
-    $remote = $host;
-    if (strtolower($encryption) === 'ssl') $remote = 'ssl://' . $host;
-
-    $errno = 0; $errstr = '';
-    $sock = @fsockopen($remote, $port, $errno, $errstr, $timeout);
-    if (!$sock) return ['DEAD', "Connection failed: $errstr (errno:$errno)"];
-    stream_set_timeout($sock, $timeout);
-
-    $read = function() use ($sock) {
-        $line = @fgets($sock, 1024);
-        return $line !== false ? trim($line) : '';
-    };
-    $send = function(string $cmd) use ($sock) {
-        @fwrite($sock, $cmd . "\r\n");
-    };
-    $expect = function(array $codes) use ($read) {
-        $r = $read();
-        foreach ($codes as $c) {
-            if (strpos($r, $c) === 0) return $r;
-        }
-        return false;
-    };
-
-    // 220
-    if ($expect(['220']) === false) { fclose($sock); return ['BLOCKED', 'No SMTP banner']; }
-
-    // EHLO
-    $send('EHLO localhost');
-    $ehlo = '';
-    while (true) {
-        $ln = $read();
-        if ($ln === '') break;
-        $ehlo .= $ln . "\n";
-        if (strpos($ln, '250 ') === 0) break;
-    }
-
-    // STARTTLS if required
-    if (strtolower($encryption) === 'tls' && stripos($ehlo, 'STARTTLS') !== false) {
-        $send('STARTTLS');
-        if ($expect(['220']) === false) { fclose($sock); return ['BLOCKED', 'STARTTLS failed']; }
-        if (!stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) { fclose($sock); return ['BLOCKED', 'TLS handshake failed']; }
-        // Re-EHLO
-        $send('EHLO localhost');
-        while (true) { $ln = $read(); if ($ln === '' || strpos($ln, '250 ') === 0) break; }
-    }
-
-    // AUTH LOGIN
-    $send('AUTH LOGIN');
-    if ($expect(['334']) === false) { fclose($sock); return ['BLOCKED', 'AUTH LOGIN not supported']; }
-
-    $send(base64_encode($username));
-    if ($expect(['334']) === false) { fclose($sock); return ['AUTH FAILED', 'Username rejected']; }
-
-    $send(base64_encode($password));
-    if ($expect(['235']) === false) { fclose($sock); return ['AUTH FAILED', 'Password rejected']; }
-
-    // MAIL FROM / RCPT / DATA then RSET abort
-    $send('MAIL FROM:<' . $username . '>');
-    if ($expect(['250']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'MAIL FROM rejected']; }
-
-    // Use a safe RCPT to self or a known address; server may accept
-    $send('RCPT TO:<postmaster@' . $host . '>');
-    if ($expect(['250','251']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'RCPT TO rejected']; }
-
-    $send('DATA');
-    if ($expect(['354']) === false) { $send('RSET'); $send('QUIT'); fclose($sock); return ['BLOCKED', 'DATA rejected']; }
-
-    // Minimal headers then abort
-    $send('From: ' . $username);
-    $send('To: postmaster@' . $host);
-    $send('Subject: SMTP Health Check');
-    $send('Date: ' . date('r'));
-    $send('');
-    $send('RSET');
-    $send('QUIT');
-    fclose($sock);
-    return ['ACTIVE', 'SMTP auth and send path ok (aborted with RSET)'];
-}
 
 $method = $_SERVER['REQUEST_METHOD'];
 
@@ -144,34 +103,40 @@ if ($method === 'POST') {
         $hourly_limit = validateInteger($data['hourly_limit'] ?? 50, 0, 1000000);
         $is_active = validateBoolean($data['is_active'] ?? 1);
         
+        // Fetch host/port/encryption from smtp_servers to validate credentials
+        $getServerStmt = $conn->prepare("SELECT host, port, encryption FROM smtp_servers WHERE id = ?");
+        $getServerStmt->bind_param("i", $smtp_server_id);
+        $getServerStmt->execute();
+        $serverResult = $getServerStmt->get_result();
+        
+        if ($serverResult->num_rows === 0) {
+            throw new Exception("Invalid SMTP server selected.");
+        }
+        
+        $serverInfo = $serverResult->fetch_assoc();
+        $getServerStmt->close();
+        
+        // Test connection
+        $testResult = testSmtpConnection(
+            $serverInfo['host'],
+            $serverInfo['port'],
+            $serverInfo['encryption'],
+            $email,
+            $password
+        );
+        
+        if (!$testResult['success']) {
+            throw new Exception("Invalid SMTP Credentials: " . $testResult['message']);
+        }
+
         // Get current user ID
         $user_id = $currentUser['id'];
-
-        // Fetch smtp server details for validation
-        $srvStmt = $conn->prepare("SELECT host, port, encryption, is_active FROM smtp_servers WHERE id = ? LIMIT 1");
-        $srvStmt->bind_param('i', $smtp_server_id);
-        $srvStmt->execute();
-        $srvRes = $srvStmt->get_result();
-        if (!$srvRes || $srvRes->num_rows === 0) {
-            throw new InvalidArgumentException('SMTP server not found');
-        }
-        $srv = $srvRes->fetch_assoc();
-        $srvStmt->close();
-
-        // Run lightweight SMTP check before inserting to provide immediate feedback
-        $check = smtpNoSendCheck($srv['host'], $srv['port'], $srv['encryption'], $email, $password);
-        // If check not ACTIVE, return failure with reason and do not store by default
-        if ($check[0] !== 'ACTIVE') {
-            http_response_code(400);
-            echo json_encode(['success' => false, 'message' => 'SMTP validation failed', 'status' => $check[0], 'info' => $check[1]]);
-            exit;
-        }
 
         $stmt = $conn->prepare("INSERT INTO smtp_accounts (smtp_server_id, email, from_name, password, daily_limit, hourly_limit, is_active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
         $stmt->bind_param("isssiiii", $smtp_server_id, $email, $from_name, $password, $daily_limit, $hourly_limit, $is_active, $user_id);
         
         if ($stmt->execute()) {
-            echo json_encode(['success' => true, 'message' => 'Account added and validated.', 'check_status' => $check[0], 'check_info' => $check[1]]);
+            echo json_encode(['success' => true, 'message' => 'Account added.']);
         } else {
             throw new Exception('Error: ' . $stmt->error);
         }
@@ -220,23 +185,27 @@ if ($method === 'PUT') {
 
         // If password is provided, update it; otherwise keep the existing one
         if (!empty($password)) {
-            // Validate new credentials before applying update
-            $srvStmt = $conn->prepare("SELECT host, port, encryption FROM smtp_servers WHERE id = ? LIMIT 1");
-            $srvStmt->bind_param('i', $smtp_server_id);
-            $srvStmt->execute();
-            $srvRes = $srvStmt->get_result();
-            if (!$srvRes || $srvRes->num_rows === 0) {
-                throw new InvalidArgumentException('SMTP server not found');
+            // Fetch host/port/encryption from smtp_servers to validate credentials
+            $getServerStmt = $conn->prepare("SELECT host, port, encryption FROM smtp_servers WHERE id = ?");
+            $getServerStmt->bind_param("i", $smtp_server_id);
+            $getServerStmt->execute();
+            $serverResult = $getServerStmt->get_result();
+            if ($serverResult->num_rows > 0) {
+                $serverInfo = $serverResult->fetch_assoc();
+                $testResult = testSmtpConnection(
+                    $serverInfo['host'],
+                    $serverInfo['port'],
+                    $serverInfo['encryption'],
+                    $email,
+                    $password
+                );
+                
+                if (!$testResult['success']) {
+                    $getServerStmt->close();
+                    throw new Exception("Invalid SMTP Credentials: " . $testResult['message']);
+                }
             }
-            $srv = $srvRes->fetch_assoc();
-            $srvStmt->close();
-
-            $check = smtpNoSendCheck($srv['host'], $srv['port'], $srv['encryption'], $email, $password);
-            if ($check[0] !== 'ACTIVE') {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'message' => 'SMTP validation failed', 'status' => $check[0], 'info' => $check[1]]);
-                exit;
-            }
+            $getServerStmt->close();
 
             if ($isAdmin) {
                 $stmt = $conn->prepare("UPDATE smtp_accounts SET email = ?, from_name = ?, password = ?, daily_limit = ?, hourly_limit = ?, is_active = ? WHERE id = ? AND smtp_server_id = ?");

@@ -34,10 +34,23 @@ class QueueManager
     
     public function __construct()
     {
-        $this->redis = new Redis();
-        $this->redis->connect('127.0.0.1', 6379, 2.0);
-        $this->redis->select(self::REDIS_DB);
-        $this->redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+        try {
+            if (!class_exists('Redis')) throw new Exception('Redis extension not installed.');
+            $this->redis = new Redis();
+            $redisConfig = require __DIR__ . '/../config/redis.php';
+            $timeout = isset($redisConfig['timeout']) ? $redisConfig['timeout'] : 2.0;
+            if (@$this->redis->connect($redisConfig['host'], $redisConfig['port'], $timeout)) {
+                if (!empty($redisConfig['password'])) {
+                    $this->redis->auth($redisConfig['password']);
+                }
+                $this->redis->select(self::REDIS_DB);
+                $this->redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+            } else {
+                error_log("[QueueManager] Could not connect to Redis at {$redisConfig['host']}:{$redisConfig['port']}");
+            }
+        } catch (Throwable $e) {
+            error_log("[QueueManager] Redis initialization error: " . $e->getMessage());
+        }
     }
     
     /**

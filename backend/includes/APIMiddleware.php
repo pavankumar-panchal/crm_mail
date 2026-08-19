@@ -10,7 +10,8 @@
 
 class RateLimiter
 {
-    private Redis $redis;
+    private ?Redis $redis = null;
+    private bool $connected = false;
     private const REDIS_DB = 5; // Database 5 for rate limiting
     
     // Rate limit tiers (requests per minute)
@@ -28,9 +29,21 @@ class RateLimiter
     
     public function __construct()
     {
-        $this->redis = new Redis();
-        $this->redis->connect('127.0.0.1', 6379, 2.0);
-        $this->redis->select(self::REDIS_DB);
+        try {
+            $redisConfig = require __DIR__ . '/../config/redis.php';
+            $this->redis = new Redis();
+            $timeout = isset($redisConfig['timeout']) ? $redisConfig['timeout'] : 2.0;
+            
+            if (@$this->redis->connect($redisConfig['host'], $redisConfig['port'], $timeout)) {
+                if (!empty($redisConfig['password'])) {
+                    $this->redis->auth($redisConfig['password']);
+                }
+                $this->redis->select(self::REDIS_DB);
+                $this->connected = true;
+            }
+        } catch (Exception $e) {
+            $this->connected = false;
+        }
     }
     
     /**
@@ -38,6 +51,15 @@ class RateLimiter
      */
     public function checkLimit(string $userId, string $userTier = 'free', string $endpoint = 'general'): array
     {
+        if (!$this->connected) {
+            return [
+                'allowed' => true,
+                'limit' => 9999,
+                'remaining' => 9999,
+                'reset' => time() + 60
+            ];
+        }
+
         // Check if user is banned
         if ($this->isBanned($userId)) {
             return [
@@ -168,6 +190,8 @@ class RateLimiter
      */
     public function getUsageStats(string $userId, array $endpoints = []): array
     {
+        if (!$this->connected) return [];
+        
         if (empty($endpoints)) {
             $endpoints = ['general'];
         }
@@ -208,15 +232,28 @@ class RateLimiter
  */
 class APIOptimization
 {
-    private Redis $redis;
+    private ?Redis $redis = null;
+    private bool $connected = false;
     private const CACHE_DB = 7; // Database 7 for campaign statistics
     
     public function __construct()
     {
-        $this->redis = new Redis();
-        $this->redis->connect('127.0.0.1', 6379, 2.0);
-        $this->redis->select(self::CACHE_DB);
-        $this->redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+        try {
+            $redisConfig = require __DIR__ . '/../config/redis.php';
+            $this->redis = new Redis();
+            $timeout = isset($redisConfig['timeout']) ? $redisConfig['timeout'] : 2.0;
+
+            if (@$this->redis->connect($redisConfig['host'], $redisConfig['port'], $timeout)) {
+                if (!empty($redisConfig['password'])) {
+                    $this->redis->auth($redisConfig['password']);
+                }
+                $this->redis->select(self::CACHE_DB);
+                $this->redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+                $this->connected = true;
+            }
+        } catch (Exception $e) {
+            $this->connected = false;
+        }
     }
     
     /**
@@ -304,6 +341,7 @@ class APIOptimization
      */
     public function cacheResponse(string $cacheKey, array $data, int $ttl = 300): void
     {
+        if (!$this->connected) return;
         $this->redis->setex($cacheKey, $ttl, $data);
     }
     
@@ -312,6 +350,7 @@ class APIOptimization
      */
     public function getCachedResponse(string $cacheKey): ?array
     {
+        if (!$this->connected) return null;
         $cached = $this->redis->get($cacheKey);
         return $cached !== false ? $cached : null;
     }
@@ -330,6 +369,7 @@ class APIOptimization
      */
     public function invalidateCache(string $pattern): int
     {
+        if (!$this->connected) return 0;
         $keys = $this->redis->keys("api:*$pattern*");
         if (!empty($keys)) {
             return $this->redis->del($keys);
@@ -345,19 +385,40 @@ class APIOptimization
  */
 class RequestLogger
 {
-    private static Redis $redis;
+    private static ?Redis $redis = null;
+    private static bool $connected = false;
+    private static bool $initialized = false;
     private const LOG_DB = 6; // Database 6 for coordination
+    
+    private static function initRedis(): void
+    {
+        if (self::$initialized) return;
+        self::$initialized = true;
+        try {
+            if (!class_exists('Redis')) throw new Exception('Redis extension not installed.');
+            $redisConfig = require __DIR__ . '/../config/redis.php';
+            self::$redis = new Redis();
+            $timeout = isset($redisConfig['timeout']) ? $redisConfig['timeout'] : 1.0;
+
+            if (@self::$redis->connect($redisConfig['host'], $redisConfig['port'], $timeout)) {
+                if (!empty($redisConfig['password'])) {
+                    self::$redis->auth($redisConfig['password']);
+                }
+                self::$redis->select(self::LOG_DB);
+                self::$connected = true;
+            }
+        } catch (Throwable $e) {
+            self::$connected = false;
+        }
+    }
     
     /**
      * Log API request
      */
     public static function log(string $endpoint, string $userId, float $duration, int $statusCode): void
     {
-        if (!isset(self::$redis)) {
-            self::$redis = new Redis();
-            self::$redis->connect('127.0.0.1', 6379, 1.0);
-            self::$redis->select(self::LOG_DB);
-        }
+        self::initRedis();
+        if (!self::$connected) return;
         
         $logEntry = [
             'endpoint' => $endpoint,
@@ -412,11 +473,8 @@ class RequestLogger
      */
     public static function getMetrics(string $endpoint): array
     {
-        if (!isset(self::$redis)) {
-            self::$redis = new Redis();
-            self::$redis->connect('127.0.0.1', 6379, 1.0);
-            self::$redis->select(self::LOG_DB);
-        }
+        self::initRedis();
+        if (!self::$connected) return [];
         
         $metricsKey = "metrics:$endpoint";
         $metrics = self::$redis->get($metricsKey);

@@ -44,7 +44,7 @@ if (!$conn || $conn->connect_error) {
 }
 
 // Disable query buffering for faster response
-mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+PgMysqli::$throwOnError = true;
 $conn->query("SET SESSION sql_mode='NO_ENGINE_SUBSTITUTION'");
 
 // Get current user

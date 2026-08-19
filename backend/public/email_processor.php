@@ -237,16 +237,15 @@ try {
         error_log("email_processor.php - Inserting data for user_id: $user_id, valid emails: $validCount");
         
         // Insert into csv_list table
-        // valid_count and invalid_count start at 0 — verification workers update them
         $stmt = $conn->prepare("
             INSERT INTO csv_list (list_name, file_name, total_emails, valid_count, invalid_count, status, created_at, user_id)
-            VALUES (?, ?, ?, 0, 0, 'running', NOW(), ?)
+            VALUES (?, ?, ?, ?, ?, 'pending', NOW(), ?)
         ");
         
         // total_emails = only emails actually inserted (after removing duplicates)
+        // This ensures accurate valid/invalid counts during verification
         $totalEmailsInserted = $validCount;
-        $zeroCount = 0;
-        $stmt->bind_param('ssii', $listName, $fileName, $totalEmailsInserted, $user_id);
+        $stmt->bind_param('ssiiii', $listName, $fileName, $totalEmailsInserted, $validCount, $invalidCount, $user_id);
         $stmt->execute();
         $csvListId = $conn->insert_id;
         $stmt->close();

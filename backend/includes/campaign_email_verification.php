@@ -553,11 +553,11 @@ function getCampaignProgressReport($conn, $campaign_id) {
     
     // Hourly sending rate
     $hourlyProgress = $conn_heavy->query("
-        SELECT 
-            DATE_FORMAT(delivery_time, '%Y-%m-%d %H:00:00') as hour,
+        SELECT
+            TO_CHAR(delivery_time, 'HH24:00:00') as hour,
             COUNT(*) as emails_sent
-        FROM CRM.mail_blaster 
-        WHERE campaign_id = $campaign_id 
+        FROM CRM.mail_blaster
+        WHERE campaign_id = $campaign_id
         AND status = 'success'
         GROUP BY hour
         ORDER BY hour DESC

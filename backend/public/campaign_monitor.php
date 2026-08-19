@@ -24,7 +24,7 @@ try {
         FROM mail_blaster mb
         WHERE mb.campaign_id NOT IN (SELECT campaign_id FROM campaign_status)
         GROUP BY mb.campaign_id
-        ON DUPLICATE KEY UPDATE campaign_id = campaign_id
+        ON CONFLICT (campaign_id) DO NOTHING
     ");
     // b) from campaign_master (not started yet)
     $conn->query("
@@ -124,7 +124,7 @@ try {
                         AND NOT EXISTS (
                             SELECT 1 FROM mail_blaster mb
                             WHERE mb.campaign_id = $campaign_id
-                            AND mb.to_mail COLLATE utf8mb4_unicode_ci = e.raw_emailid COLLATE utf8mb4_unicode_ci
+                            AND mb.to_mail = e.raw_emailid
                         )
                     ");
                     if ($unclaimedRes) {

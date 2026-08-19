@@ -1,0 +1,24 @@
+# Dependencies (regenerate via composer install / npm install)
+node_modules/
+backend/single_email/vendor/
+backend/single_email/bulk/vendor_predis/
+
+# Runtime data / logs / locks (may contain recipient PII — never commit)
+backend/logs/
+backend/public/logs/
+backend/storage/
+backend/single_email/storage/
+backend/tmp/
+*.log
+
+# Build output
+frontend/dist/
+frontend/dist-ssr/
+frontend/.vite/
+*.local
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store

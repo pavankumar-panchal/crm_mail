@@ -3,9 +3,9 @@
 date_default_timezone_set('Asia/Kolkata');
 
 // ABSOLUTE FIRST LOG - write to file directly
-// file_put_contents('/tmp/get_csv_list_debug.log', date('Y-m-d H:i:s') . " - REQUEST START\n", FILE_APPEND); // Disabled
-// file_put_contents('/tmp/get_csv_list_debug.log', "Origin: " . ($_SERVER['HTTP_ORIGIN'] ?? 'none') . "\n", FILE_APPEND); // Disabled
-// file_put_contents('/tmp/get_csv_list_debug.log', "Method: " . ($_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN') . "\n", FILE_APPEND); // Disabled
+file_put_contents('/tmp/get_csv_list_debug.log', date('Y-m-d H:i:s') . " - REQUEST START\n", FILE_APPEND);
+file_put_contents('/tmp/get_csv_list_debug.log', "Origin: " . ($_SERVER['HTTP_ORIGIN'] ?? 'none') . "\n", FILE_APPEND);
+file_put_contents('/tmp/get_csv_list_debug.log', "Method: " . ($_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN') . "\n", FILE_APPEND);
 
 // Log immediately
 error_log(">>> get_csv_list.php REQUEST START - Method: " . ($_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN'));
@@ -149,11 +149,13 @@ $result = $stmt->get_result();
 
 $lists = [];
 while ($row = $result->fetch_assoc()) {
-    // Single query: get processed count (domain_processed=1) + failed count per list
+    // Single query: get processed count, failed, valid, and invalid counts dynamically per list
     $statsStmt = $conn->prepare("
         SELECT 
             SUM(CASE WHEN domain_processed = 1 THEN 1 ELSE 0 END) AS processed_count,
-            SUM(CASE WHEN domain_status = 2 THEN 1 ELSE 0 END) AS failed_count
+            SUM(CASE WHEN domain_status = 2 THEN 1 ELSE 0 END) AS failed_count,
+            SUM(CASE WHEN domain_status = 1 AND domain_processed = 1 THEN 1 ELSE 0 END) AS valid_count,
+            SUM(CASE WHEN domain_status = 0 AND domain_processed = 1 THEN 1 ELSE 0 END) AS invalid_count
         FROM emails WHERE csv_list_id = ?
     ");
     $statsStmt->bind_param("i", $row['id']);
@@ -164,12 +166,23 @@ while ($row = $result->fetch_assoc()) {
     $processedCount = intval($statsRow['processed_count'] ?? 0);
     $row['failed_count'] = intval($statsRow['failed_count'] ?? 0);
     $row['processed_count'] = $processedCount;
+    
+    // Override outdated valid/invalid counts with perfectly accurate live DB numbers
+    $row['valid_count'] = intval($statsRow['valid_count'] ?? 0);
+    $row['invalid_count'] = intval($statsRow['invalid_count'] ?? 0);
 
-    // Compute progress from actual domain_processed count — never from stale valid/invalid counters
+    // Compute progress from actual domain_processed count
     $totalEmails = intval($row['total_emails']) ?: 0;
     $row['progress_percent'] = ($totalEmails > 0)
         ? min(100, round(($processedCount / $totalEmails) * 100))
         : 0;
+        
+    // Auto-correct the displayed status if it's progressing but marked pending
+    if ($row['status'] === 'pending' && $processedCount > 0 && $processedCount < $totalEmails) {
+        $row['status'] = 'running';
+    } elseif ($processedCount >= $totalEmails && $totalEmails > 0) {
+        $row['status'] = 'completed';
+    }
 
     $lists[] = $row;
 }

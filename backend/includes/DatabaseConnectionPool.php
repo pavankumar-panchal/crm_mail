@@ -505,6 +505,7 @@ class CachedQuery
     public static function invalidate(string $pattern): void
     {
         $redis = self::getRedis();
+        if (!$redis) return;
         
         $keys = $redis->keys(self::CACHE_PREFIX . $pattern . '*');
         if (!empty($keys)) {
@@ -512,13 +513,31 @@ class CachedQuery
         }
     }
     
-    private static function getRedis(): Redis
+    private static function getRedis(): ?Redis
     {
         if (self::$redis === null) {
-            self::$redis = new Redis();
-            self::$redis->connect('127.0.0.1', 6379);
-            self::$redis->select(8); // Database 8 for user data cache
-            self::$redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+            try {
+                if (!class_exists('Redis')) throw new Exception('Redis extension not installed.');
+                $redisConfig = require __DIR__ . '/../config/redis.php';
+                self::$redis = new Redis();
+                $timeout = isset($redisConfig['timeout']) ? $redisConfig['timeout'] : 2.0;
+                
+                if (!@self::$redis->connect($redisConfig['host'], $redisConfig['port'], $timeout)) {
+                    self::$redis = null;
+                    return null;
+                }
+                
+                if (!empty($redisConfig['password'])) {
+                    self::$redis->auth($redisConfig['password']);
+                }
+                
+                self::$redis->select(8); // Database 8 for user data cache
+                self::$redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+            } catch (Throwable $e) {
+                error_log("[CachedQuery] Redis connect failed: " . $e->getMessage());
+                self::$redis = null;
+                return null;
+            }
         }
         
         return self::$redis;
@@ -532,6 +551,7 @@ class CachedQuery
     private static function getFromCache(string $key): ?array
     {
         $redis = self::getRedis();
+        if (!$redis) return null;
         $cached = $redis->get($key);
         
         return $cached !== false ? $cached : null;
@@ -540,6 +560,7 @@ class CachedQuery
     private static function storeInCache(string $key, array $data, int $ttl): void
     {
         $redis = self::getRedis();
+        if (!$redis) return;
         $redis->setex($key, $ttl, $data);
     }
 }

@@ -211,7 +211,7 @@ function getDashboardStats($db)
         COUNT(*) as total,
         SUM(is_unsubscribe) as unsubscribes,
         SUM(is_bounce) as bounces,
-        SUM(IF(is_unsubscribe = 0 AND is_bounce = 0, 1, 0)) as replies
+        SUM(CASE WHEN is_unsubscribe = 0 AND is_bounce = 0 THEN 1 ELSE 0 END) as replies
         FROM processed_emails";
 
     $result = $db->query($query);

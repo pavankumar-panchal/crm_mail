@@ -45,23 +45,7 @@ foreach ($php_cli_candidates as $candidate) {
 }
 
 if (!$php_cli) {
-    // Try system() first (available on Server 2), then exec()
-    if (function_exists('system')) {
-        ob_start();
-        @system('command -v php 2>/dev/null');
-        $php_cli = trim(ob_get_clean());
-        if (!$php_cli) $php_cli = 'php';
-    } else if (function_exists('exec')) {
-        $php_cmd_output = [];
-        @exec('command -v php 2>/dev/null', $php_cmd_output);
-        $php_cli = isset($php_cmd_output[0]) ? trim($php_cmd_output[0]) : 'php';
-    } else if (file_exists('/opt/plesk/php/8.1/bin/php')) {
-        $php_cli = '/opt/plesk/php/8.1/bin/php';
-    } else if (defined('PHP_BINARY') && PHP_BINARY) {
-        $php_cli = PHP_BINARY;
-    } else {
-        $php_cli = 'php';
-    }
+    $php_cli = trim(shell_exec('command -v php 2>/dev/null')) ?: 'php';
 }
 
 $script = __DIR__ . '/../includes/email_blast_parallel.php';
@@ -71,11 +55,12 @@ if (!file_exists($script)) {
     exit;
 }
 
-// Launch worker - redirect to /dev/null (no log files)
+// Launch worker
 $cmd = sprintf(
-    '%s %s %d > /dev/null 2>&1 & echo $!',
+    '%s %s %d > /tmp/worker_debug_%d.log 2>&1 & echo $!',
     escapeshellarg($php_cli),
     escapeshellarg($script),
+    $campaign_id,
     $campaign_id
 );
 
@@ -92,7 +77,8 @@ echo json_encode([
     'pid' => $pid,
     'php_cli' => $php_cli,
     'command' => $cmd,
-    'message' => "Workers launched (no log files created)."
+    'log_file' => "/tmp/worker_debug_$campaign_id.log",
+    'message' => "Workers launched. Check log file for details."
 ]);
 
 $conn->close();

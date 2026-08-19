@@ -420,11 +420,11 @@ function startCampaign($conn, $campaign_id)
 
             // Robust PHP binary detection for spawning background worker
             $php_cli_candidates = [
-                '/opt/plesk/php/8.1/bin/php',   // Plesk PHP 8.1 (Production Preferred)
+                '/usr/bin/php',                 // Standard system PHP (8.3.6 found)
+                '/opt/lampp/bin/php',           // XAMPP PHP (8.2.12 found)
+                '/opt/plesk/php/8.1/bin/php',   // Plesk PHP 8.1
                 '/usr/bin/php8.1',              // Standard PHP 8.1
-                '/usr/local/bin/php',
-                '/usr/bin/php',
-                '/opt/lampp/bin/php'            // XAMPP
+                '/usr/local/bin/php'
             ];
             
             $php_bin = null;

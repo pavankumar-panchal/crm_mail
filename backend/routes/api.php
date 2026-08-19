@@ -180,30 +180,7 @@ try {
             break;
 
         case ($request === '/api/master/smtps'):
-            error_log("API Router: Routing to master_smtps.php (requires Server 2 connection)");
-            try {
-                // Start output buffering to catch any unexpected output
-                ob_start();
-                
-                define('ROUTER_HANDLED', true);
-                require __DIR__ . '/../includes/master_smtps.php';
-                
-                // Clear buffer if successful
-                ob_end_clean();
-            } catch (Exception $e) {
-                // Clear any buffered output
-                while (ob_get_level()) ob_end_clean();
-                
-                error_log("FATAL: SMTP servers endpoint failed: " . $e->getMessage());
-                error_log("Stack trace: " . $e->getTraceAsString());
-                header('Content-Type: application/json');
-                http_response_code(500);
-                echo json_encode([
-                    'success' => false,
-                    'error' => 'Failed to load SMTP servers',
-                    'message' => 'Unable to connect to campaign database. Please try again.'
-                ]);
-            }
+            require __DIR__ . '/../includes/master_smtps.php';
             break;
 
         case ($request === '/api/master/distribution'):
@@ -254,6 +231,10 @@ try {
         case (preg_match('#^/api/master/smtps/(\d+)/accounts$#', $request, $m) ? true : false):
             $_GET['smtp_server_id'] = $m[1];
             require __DIR__ . '/../includes/smtp_accounts.php';
+            break;
+
+        case ($request === '/api/check_env'):
+            require __DIR__ . '/../api/check_env.php';
             break;
 
         default:

@@ -239,7 +239,7 @@ echo "\n";
 echo "--- Database Connection Test ---\n";
 try {
     require_once __DIR__ . '/../config/db.php';
-    if (isset($conn) && $conn instanceof mysqli) {
+    if (isset($conn) && $conn instanceof PgMysqli) {
         if ($conn->connect_error) {
             $errors[] = "✗ Database connection failed: " . $conn->connect_error;
             echo "✗ Database connection failed: " . $conn->connect_error . "\n";

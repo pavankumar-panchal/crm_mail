@@ -227,7 +227,6 @@ class EmailProcessor {
              is_unsubscribe, is_bounce, bounce_reason, unsubscribe_method, 
              date_received, uid, seen)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE seen = VALUES(seen)
         ");
         
         $date_received = date('Y-m-d H:i:s', strtotime($email['date']));

@@ -137,23 +137,7 @@ function startCampaignProcess($conn, $campaign_id) {
     }
     
     if (!$php_cli) {
-        // Try system() first (available on Server 2), then exec()
-        if (function_exists('system')) {
-            ob_start();
-            @system('command -v php 2>/dev/null');
-            $php_cli = trim(ob_get_clean());
-            if (!$php_cli) $php_cli = 'php';
-        } else if (function_exists('exec')) {
-            $php_cmd_output = [];
-            @exec('command -v php 2>/dev/null', $php_cmd_output);
-            $php_cli = isset($php_cmd_output[0]) ? trim($php_cmd_output[0]) : 'php';
-        } else if (file_exists('/opt/plesk/php/8.1/bin/php')) {
-            $php_cli = '/opt/plesk/php/8.1/bin/php';
-        } else if (defined('PHP_BINARY') && PHP_BINARY) {
-            $php_cli = PHP_BINARY;
-        } else {
-            $php_cli = 'php';
-        }
+        $php_cli = trim(shell_exec('command -v php 2>/dev/null')) ?: 'php';
     }
     
     $script = __DIR__ . '/email_blast_parallel.php';

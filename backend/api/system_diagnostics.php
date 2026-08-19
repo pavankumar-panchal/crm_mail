@@ -66,19 +66,8 @@ try {
         ];
     }
     
-    // CPU count - using system() first (Server 2), then exec()
-    if (function_exists('system')) {
-        ob_start();
-        @system('nproc 2>/dev/null');
-        $cpu_count = trim(ob_get_clean());
-        $diagnostics['server']['cpu_count'] = $cpu_count ? (int)$cpu_count : 1;
-    } else if (function_exists('exec')) {
-        $cpu_output = [];
-        @exec('nproc 2>/dev/null', $cpu_output);
-        $diagnostics['server']['cpu_count'] = isset($cpu_output[0]) ? (int)$cpu_output[0] : 1;
-    } else {
-        $diagnostics['server']['cpu_count'] = 1; // Default if both disabled
-    }
+    // CPU count
+    $diagnostics['server']['cpu_count'] = (int)shell_exec('nproc');
     
 } catch (Exception $e) {
     $diagnostics['server']['error'] = $e->getMessage();

@@ -30,8 +30,9 @@ $campaignId = (int)$campaignId;
 
 require_once $root . '/config/db.php';
 
-function db_now(mysqli $conn): string {
-    $res = $conn->query("SELECT DATE_FORMAT(CONVERT_TZ(NOW(), @@session.time_zone, '+05:30'), '%Y-%m-%d %H:%i:%s') AS now_ist");
+function db_now(PgMysqli $conn): string {
+    // Connection session time zone is already set to Asia/Kolkata (see db.php), so NOW() is IST already.
+    $res = $conn->query("SELECT TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS') AS now_ist");
     if ($res && ($row = $res->fetch_assoc())) {
         return $row['now_ist'];
     }

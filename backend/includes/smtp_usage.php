@@ -3,7 +3,7 @@
 // Note: Expects $conn (mysqli) to be already defined by caller
 // Uses EXISTING smtp_usage table schema: smtp_id, date, hour, emails_sent
 
-function ensureSmtpUsageSchema(mysqli $conn): void {
+function ensureSmtpUsageSchema(PgMysqli $conn): void {
     // Check if table exists and has correct columns
     $check = $conn->query("SHOW TABLES LIKE 'smtp_usage'");
     if ($check && $check->num_rows > 0) {
@@ -33,7 +33,7 @@ function ensureSmtpUsageSchema(mysqli $conn): void {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 }
 
-function getUsage(mysqli $conn, int $smtp_server_id, int $account_id): array {
+function getUsage(PgMysqli $conn, int $smtp_server_id, int $account_id): array {
     $date = date('Y-m-d');
     $hour = intval(date('G'));
     
@@ -62,13 +62,13 @@ function getUsage(mysqli $conn, int $smtp_server_id, int $account_id): array {
     return ['sent_hour' => $sent_hour, 'sent_day' => $sent_day];
 }
 
-function incrementUsage(mysqli $conn, int $smtp_server_id, int $account_id, int $count = 1): void {
+function incrementUsage(PgMysqli $conn, int $smtp_server_id, int $account_id, int $count = 1): void {
     $date = date('Y-m-d');
     $hour = intval(date('G'));
     $smtp_id = $account_id;
     
     // Insert or update current hour
-    $stmt = $conn->prepare('INSERT INTO smtp_usage (smtp_id, date, hour, emails_sent, timestamp) VALUES (?, ?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE emails_sent = emails_sent + ?, timestamp = NOW()');
+    $stmt = $conn->prepare('INSERT INTO smtp_usage (smtp_id, date, hour, emails_sent, timestamp) VALUES (?, ?, ?, ?, NOW()) ON CONFLICT (smtp_id, date, hour, user_id) DO UPDATE SET emails_sent = smtp_usage.emails_sent + ?, timestamp = NOW()');
     $stmt->bind_param('isiii', $smtp_id, $date, $hour, $count, $count);
     $stmt->execute();
 }

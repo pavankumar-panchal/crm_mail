@@ -38,6 +38,24 @@ if (!isset($conn) || $conn->connect_error) {
 $method = $_SERVER['REQUEST_METHOD'];
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
+// Ensure timestamp columns exist on mail_templates
+try {
+    $dbNameRes = $conn->query("SELECT DATABASE() as db");
+    $dbName = $dbNameRes ? $dbNameRes->fetch_assoc()['db'] : '';
+    if ($dbName) {
+        $colCheck = $conn->query("SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '" . $conn->real_escape_string($dbName) . "' AND TABLE_NAME = 'mail_templates' AND COLUMN_NAME = 'created_at'");
+        if ($colCheck) {
+            $hasCreated = (int)$colCheck->fetch_assoc()['cnt'] > 0;
+            if (!$hasCreated) {
+                @ $conn->query("ALTER TABLE mail_templates ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP");
+                @ $conn->query("ALTER TABLE mail_templates ADD COLUMN updated_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP");
+            }
+        }
+    }
+} catch (Exception $e) {
+    // Migration failed silently; not critical for runtime
+}
+
 try {
     switch ($method) {
         case 'GET':
@@ -91,7 +109,7 @@ try {
     ]);
 }
 
-if (isset($conn) && $conn instanceof mysqli) {
+if (isset($conn) && $conn instanceof PgMysqli) {
     $conn->close();
 }
 
@@ -108,7 +126,7 @@ function listTemplates($conn) {
               LENGTH(template_html) as html_length
               FROM mail_templates 
               $userFilter
-              ORDER BY is_active DESC, template_name ASC";
+              ORDER BY created_at DESC, is_active DESC, template_name ASC";
     
     $result = $conn->query($query);
     
@@ -119,6 +137,9 @@ function listTemplates($conn) {
     $templates = [];
     while ($row = $result->fetch_assoc()) {
         $row['merge_fields'] = json_decode($row['merge_fields'], true);
+        if (!isset($row['created_at']) || empty($row['created_at'])) {
+            $row['created_at'] = isset($row['updated_at']) && !empty($row['updated_at']) ? $row['updated_at'] : null;
+        }
         $templates[] = $row;
     }
     
@@ -151,6 +172,9 @@ function getTemplate($conn) {
     
     $template = $result->fetch_assoc();
     $template['merge_fields'] = json_decode($template['merge_fields'], true);
+    if (!isset($template['created_at']) || empty($template['created_at'])) {
+        $template['created_at'] = isset($template['updated_at']) && !empty($template['updated_at']) ? $template['updated_at'] : null;
+    }
     
     echo json_encode(['success' => true, 'template' => $template]);
 }

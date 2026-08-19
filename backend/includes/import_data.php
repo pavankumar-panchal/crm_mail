@@ -84,7 +84,7 @@ if ($action === 'list') {
         COUNT(CASE WHEN is_active = 0 OR Emails IS NULL OR Emails = '' THEN 1 END) as invalid_count,
         MIN(imported_at) as imported_at,
         user_id as batch_user_id,
-        GROUP_CONCAT(DISTINCT Emails ORDER BY Emails SEPARATOR ', ') as sample_emails,
+        STRING_AGG(DISTINCT Emails, ', ' ORDER BY Emails) as sample_emails,
         'completed' as status
     FROM imported_recipients
     " . $whereClause . "

@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bulk Validation — Live Workers</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg:            #f6f3ec;
+    --surface:       #ffffff;
+    --surface-sunk:  #efece2;
+    --border:        #ddd8c8;
+    --border-soft:   #e8e4d6;
+    --text-primary:  #1a1d1a;
+    --text-secondary:#5c5f56;
+    --text-muted:    #8b8d81;
+    --accent:        #0e6b64;
+    --accent-soft:   #dcefe9;
+    --accent-ink:    #ffffff;
+
+    --good:     #0ca30c;
+    --good-soft:#dcf5dc;
+    --warning:  #b8790a;
+    --warning-soft: #f7e8cf;
+    --serious:  #ec835a;
+    --critical: #d03b3b;
+    --neutral-status: #8b8d81;
+    --neutral-soft: #ececec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --bg:            #14181a;
+      --surface:       #1c2123;
+      --surface-sunk:  #101415;
+      --border:        #2c3234;
+      --border-soft:   #23282a;
+      --text-primary:  #f1efe6;
+      --text-secondary:#b3b6ab;
+      --text-muted:    #787c74;
+      --accent:        #3fbdb2;
+      --accent-soft:   #1c3735;
+      --accent-ink:    #08201d;
+
+      --good:     #2fbf2f;
+      --good-soft:#173617;
+      --warning:  #e0ab52;
+      --warning-soft: #3a2e17;
+      --serious:  #ec835a;
+      --critical: #e66767;
+      --neutral-status: #787c74;
+      --neutral-soft: #24282a;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg:            #14181a;
+    --surface:       #1c2123;
+    --surface-sunk:  #101415;
+    --border:        #2c3234;
+    --border-soft:   #23282a;
+    --text-primary:  #f1efe6;
+    --text-secondary:#b3b6ab;
+    --text-muted:    #787c74;
+    --accent:        #3fbdb2;
+    --accent-soft:   #1c3735;
+    --accent-ink:    #08201d;
+
+    --good:     #2fbf2f;
+    --good-soft:#173617;
+    --warning:  #e0ab52;
+    --warning-soft: #3a2e17;
+    --serious:  #ec835a;
+    --critical: #e66767;
+    --neutral-status: #787c74;
+    --neutral-soft: #24282a;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text-primary); }
+  body {
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 15px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+
+  .page { max-width: 1180px; margin: 0 auto; padding: 32px 24px 80px; }
+
+  header.top {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 20px;
+    padding-bottom: 22px; margin-bottom: 26px; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .eyebrow { font-size: 11.5px; font-weight: 600; letter-spacing: .11em; text-transform: uppercase; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: -.01em; margin: 6px 0 0; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); flex: none; animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .live-dot { animation: none; } }
+  .meta-row { font-size: 12.5px; color: var(--text-muted); display: flex; gap: 14px; flex-wrap: wrap; margin-top: 6px; }
+
+  .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .stat-tile { background: var(--surface); border: 1px solid var(--border-soft); border-radius: 10px; padding: 14px 16px; min-width: 150px; }
+  .stat-tile .num { font-size: 26px; font-weight: 700; }
+  .stat-tile .lbl { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; }
+
+  section { margin-bottom: 40px; }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
+  .section-head h2 { font-size: 16px; font-weight: 700; margin: 0; }
+  .section-sub { font-size: 12.5px; color: var(--text-secondary); }
+
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); margin-bottom: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend .sw { width: 8px; height: 8px; border-radius: 50%; }
+
+  .worker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .worker-card { background: var(--surface); border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px 14px; }
+  .worker-card .top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .worker-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-pill { font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 100px; display: inline-flex; align-items: center; gap: 5px; text-transform: uppercase; letter-spacing: .03em; flex: none; }
+  .status-pill .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .status-active { background: var(--good-soft); color: var(--good); }
+  .status-active .dot { animation: pulse 1.4s ease-in-out infinite; }
+  .status-finished { background: var(--neutral-soft); color: var(--text-secondary); }
+  .status-idle_exit { background: var(--neutral-soft); color: var(--text-secondary); }
+  .status-stale { background: var(--warning-soft); color: var(--warning); }
+  .status-no_work { background: var(--surface-sunk); color: var(--text-muted); border: 1px dashed var(--border); }
+  .worker-domain { font-size: 12px; color: var(--text-secondary); margin-bottom: 8px; min-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .worker-domain .lbl { color: var(--text-muted); }
+  .worker-stats { display: flex; justify-content: space-between; font-size: 12px; }
+  .worker-stats .v { font-weight: 600; }
+  .worker-stats .l { color: var(--text-muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
+
+  .empty-state { background: var(--surface); border: 1px dashed var(--border); border-radius: 10px; padding: 28px; text-align: center; color: var(--text-secondary); font-size: 13.5px; }
+
+  .batch-card { background: var(--surface); border: 1px solid var(--border-soft); border-radius: 10px; padding: 16px 18px; margin-bottom: 10px; }
+  .batch-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+  .batch-name { font-size: 13.5px; font-weight: 600; }
+  .batch-id { font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--text-muted); }
+  .bar-track { height: 10px; background: var(--surface-sunk); border-radius: 5px; overflow: hidden; margin-bottom: 10px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 5px; transition: width .4s ease; }
+  .batch-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 10px; font-size: 12px; }
+  .batch-stats .v { font-weight: 700; font-size: 14px; }
+  .batch-stats .l { color: var(--text-muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; margin-top: 2px; }
+  .v-good { color: var(--good); } .v-crit { color: var(--critical); }
+
+  footer { margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); }
+</style>
+</head>
+<body>
+
+<div class="page">
+  <header class="top">
+    <div>
+      <div class="eyebrow"><span class="live-dot"></span>Bulk Email Validation &middot; Live</div>
+      <h1>Workers &amp; Batch Progress</h1>
+      <div class="meta-row">
+        <span id="last-updated">connecting&hellip;</span>
+        <span id="poll-interval">refreshing every 2.5s</span>
+      </div>
+    </div>
+    <div class="stat-row" style="flex: 0 0 auto; min-width: 340px;">
+      <div class="stat-tile"><div class="num mono" id="stat-active">&mdash;</div><div class="lbl">Active workers</div></div>
+      <div class="stat-tile"><div class="num mono" id="stat-process">&mdash;</div><div class="lbl">Live OS processes</div></div>
+      <div class="stat-tile"><div class="num mono" id="stat-batches">&mdash;</div><div class="lbl">Batches in progress</div></div>
+    </div>
+  </header>
+
+  <section>
+    <div class="section-head">
+      <h2>Workers</h2>
+      <div class="section-sub" id="worker-count-sub"></div>
+    </div>
+    <div class="legend">
+      <span><span class="sw" style="background:var(--good)"></span>Active</span>
+      <span><span class="sw" style="background:var(--warning)"></span>Stale (no update in 2.5min+)</span>
+      <span><span class="sw" style="background:var(--neutral-status)"></span>Finished (did real work)</span>
+      <span><span class="sw" style="background:var(--text-muted); border:1px dashed var(--border)"></span>No work available (batch too small for every worker)</span>
+    </div>
+    <div id="worker-grid" class="worker-grid"></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Batches in progress</h2>
+    </div>
+    <div id="batch-list"></div>
+  </section>
+
+  <footer>Polls <code class="mono">bulk_live_status.php</code> directly — no data is cached client-side beyond the current view.</footer>
+</div>
+
+<script>
+const KEY = new URLSearchParams(location.search).get('key') || '';
+const ENDPOINT = 'bulk_live_status.php' + (KEY ? ('?key=' + encodeURIComponent(KEY)) : '');
+const POLL_MS = 2500;
+
+function fmt(n) { return (n ?? 0).toLocaleString('en-US'); }
+function fmtDuration(sec) {
+  if (sec === null || sec === undefined) return '&mdash;';
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+function esc(s) { return (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function statusLabel(s) {
+  return { active: 'Active', finished: 'Finished', idle_exit: 'Idle exit', stale: 'Stale', unknown: 'Unknown', no_work: 'No work' }[s] || s;
+}
+
+function renderWorkers(workers) {
+  const grid = document.getElementById('worker-grid');
+  if (!workers.length) {
+    grid.innerHTML = '';
+    grid.parentElement.querySelector('.empty-state')?.remove();
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = 'No worker activity in the last 20 minutes — the cron tick may be between runs, or nothing is queued right now.';
+    grid.after(empty);
+    return;
+  }
+  document.querySelector('.empty-state')?.remove();
+
+  // Active first, then stale, then finished — most relevant first.
+  const order = { active: 0, stale: 1, unknown: 2, idle_exit: 3, finished: 4, no_work: 5 };
+  const sorted = [...workers].sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.name.localeCompare(b.name));
+
+  grid.innerHTML = sorted.map(w => `
+    <div class="worker-card">
+      <div class="top-row">
+        <div class="worker-name mono" title="${esc(w.name)}">${esc(w.name)}</div>
+        <span class="status-pill status-${esc(w.status)}"><span class="dot" style="background:currentColor"></span>${statusLabel(w.status)}</span>
+      </div>
+      <div class="worker-domain">${w.current_domain ? `<span class="lbl">domain:</span> ${esc(w.current_domain)}${w.claim_progress ? ` <span class="lbl">(${esc(w.claim_progress)})</span>` : ''}` : (w.status === 'active' ? '&nbsp;' : '<span class="lbl">no domain claimed</span>')}</div>
+      <div class="worker-stats">
+        <div><div class="v mono">${fmt(w.domains)}</div><div class="l">Domains</div></div>
+        <div><div class="v mono">${fmt(w.emails)}</div><div class="l">Emails</div></div>
+        <div><div class="v mono">${fmtDuration(w.elapsed_sec)}</div><div class="l">Elapsed</div></div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderBatches(batches) {
+  const list = document.getElementById('batch-list');
+  if (!batches.length) {
+    list.innerHTML = '<div class="empty-state">No batches currently pending or running.</div>';
+    return;
+  }
+  list.innerHTML = batches.map(b => `
+    <div class="batch-card">
+      <div class="batch-head">
+        <div><span class="batch-name">${esc(b.list_name)}</span> <span class="batch-id mono">#${esc(b.batch_id)}</span></div>
+        <div class="mono" style="font-size:13px;font-weight:700;">${b.percent}%</div>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, b.percent)}%"></div></div>
+      <div class="batch-stats">
+        <div><div class="v mono">${fmt(b.total)}</div><div class="l">Total</div></div>
+        <div><div class="v mono">${fmt(b.completed)}</div><div class="l">Completed</div></div>
+        <div><div class="v mono v-good">${fmt(b.valid)}</div><div class="l">Valid</div></div>
+        <div><div class="v mono v-crit">${fmt(b.invalid)}</div><div class="l">Invalid</div></div>
+        <div><div class="v mono">${b.rate_per_sec ?? 0}/s</div><div class="l">Rate</div></div>
+        <div><div class="v mono">${fmtDuration(b.eta_sec)}</div><div class="l">ETA</div></div>
+      </div>
+    </div>
+  `).join('');
+}
+
+let failCount = 0;
+async function poll() {
+  try {
+    const res = await fetch(ENDPOINT, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    failCount = 0;
+
+    document.getElementById('stat-active').textContent = fmt(data.active_workers);
+    document.getElementById('stat-process').textContent = data.live_process_count === null ? '&mdash;' : fmt(data.live_process_count);
+    document.getElementById('stat-batches').textContent = fmt(data.batches.length);
+    document.getElementById('worker-count-sub').textContent = `${data.workers.length} worker(s) seen in the last 20 minutes`;
+    document.getElementById('last-updated').textContent = 'last updated ' + new Date(data.timestamp).toLocaleTimeString();
+
+    renderWorkers(data.workers);
+    renderBatches(data.batches);
+  } catch (e) {
+    failCount++;
+    document.getElementById('last-updated').textContent = failCount > 2
+      ? 'connection lost — retrying…'
+      : 'update failed, retrying…';
+  } finally {
+    setTimeout(poll, POLL_MS);
+  }
+}
+poll();
+</script>
+
+</body>
+</html>

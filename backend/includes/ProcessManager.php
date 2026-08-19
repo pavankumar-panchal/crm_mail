@@ -64,45 +64,8 @@ class ProcessManager
             escapeshellarg((string)$logFile)
         );
         
-        // Try available functions in order: system() -> proc_open() -> exec()
-        // Server 2 has system() and proc_open() enabled, but exec() disabled
-        if (function_exists('system')) {
-            // system() is available on Server 2
-            ob_start();
-            @system($cmd, $ret);
-            $pid = trim(ob_get_clean());
-            return (int)$pid;
-        } else if (function_exists('proc_open')) {
-            // Fallback: Use proc_open() when system() not available
-            $descriptors = [
-                0 => ['pipe', 'r'],  // stdin
-                1 => ['file', $logFile, 'a'],  // stdout
-                2 => ['file', $logFile, 'a']   // stderr
-            ];
-            
-            $process = @proc_open(
-                escapeshellarg($phpBin) . ' ' . escapeshellarg($script) . $argStr,
-                $descriptors,
-                $pipes
-            );
-            
-            if (is_resource($process)) {
-                $status = proc_get_status($process);
-                $pid = $status['pid'];
-                proc_close($process);
-                return (int)$pid;
-            }
-            return 0;
-        } else if (function_exists('exec')) {
-            $pid_output = [];
-            @exec($cmd, $pid_output);
-            $pid = isset($pid_output[0]) ? trim($pid_output[0]) : '0';
-            return (int)$pid;
-        } else {
-            // No execution functions available - log error
-            error_log("[ProcessManager] Cannot spawn process - system(), proc_open(), and exec() are disabled");
-            return 0;
-        }
+        $pid = trim(shell_exec($cmd));
+        return (int)$pid;
     }
     
     public static function closeConnections(...$connections) {
